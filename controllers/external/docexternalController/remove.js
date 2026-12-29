@@ -1,95 +1,103 @@
 const fs = require("fs").promises;
-const fsSync = require("fs");
-const prisma = require("../../../prisma/prisma");
 const path = require("path");
+const prisma = require("../../../prisma/prisma");
+
+const safeUnlink = async (filePath) => {
+  try {
+    await fs.unlink(filePath);
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      console.error("Error deleting file:", filePath, err.message);
+    }
+  }
+};
 
 module.exports = async (req, res) => {
   try {
-    const { docexternalId } = req.params;
+    const idNum = Number(req.params.docexternalId);
+    if (!req.params.docexternalId || !Number.isInteger(idNum) || idNum <= 0) {
+      return res.status(400).json({ message: "Invalid docexternalId" });
+    }
 
-    const docex = await prisma.docExternal.findUnique({
-      where: {
-        id: Number(docexternalId),
-      },
-    });
+    // 1. ดึงเฉพาะชื่อไฟล์ที่ต้องลบพร้อมกันด้วย Promise.all
+    const [docex, docexLogs, docexTrackings, docExports] = await Promise.all([
+      prisma.docExternal.findUnique({
+        where: { id: idNum },
+        select: { id: true, docex_file: true },
+      }),
+      prisma.docexLog.findMany({
+        where: { docexId: idNum, docexlog_file: { not: null } },
+        select: { docexlog_file: true },
+      }),
+      prisma.docexTracking.findMany({
+        where: { docexId: idNum, docexlog_file: { not: null } },
+        select: { docexlog_file: true },
+      }),
+      prisma.docExport.findMany({
+        where: { docexId: idNum, export_file: { not: null } },
+        select: { export_file: true },
+      }),
+    ]);
 
     if (!docex) {
       return res.status(404).json({ message: "Document not found" });
     }
 
-    // 1. ลบไฟล์ของ docExternal แบบ Non-blocking Async
+    // 2. ลบข้อมูลในฐานข้อมูลให้สำเร็จก่อนใน Transaction เดียว
+    await prisma.$transaction([
+      prisma.docExport.deleteMany({ where: { docexId: idNum } }),
+      prisma.docexLog.deleteMany({ where: { docexId: idNum } }),
+      prisma.docexTracking.deleteMany({ where: { docexId: idNum } }),
+      prisma.docExternal.delete({ where: { id: idNum } }),
+    ]);
+
+    // 3. ลบไฟล์ทั้งหมดบน Disk แบบ Parallel หลังจากลบ DB สำเร็จแล้วเท่านั้น
+    const filesToDelete = new Set();
+
     if (docex.docex_file) {
-      const filedocPath = path.join(
-        __dirname,
-        "../../../uploads/document",
-        docex.docex_file
-      );
-      if (fsSync.existsSync(filedocPath)) {
-        await fs.unlink(filedocPath).catch((err) => console.error("Error deleting doc file:", err.message));
-      }
-    }
-
-    // 2. ค้นหาและลบไฟล์ของ logs ที่เกี่ยวข้อง
-    const docexLogs = await prisma.docexLog.findMany({
-      where: { docexId: Number(docexternalId) },
-    });
-
-    const deletedFiles = new Set();
-    for (const log of docexLogs) {
-      if (log.docexlog_file) {
-        const logFilePath = path.join(
+      filesToDelete.add(
+        path.join(
           __dirname,
-          "../../../uploads/documentlog",
-          log.docexlog_file
-        );
-
-        if (!deletedFiles.has(log.docexlog_file) && fsSync.existsSync(logFilePath)) {
-          deletedFiles.add(log.docexlog_file);
-          await fs.unlink(logFilePath).catch((err) => console.error("Error deleting log file:", err.message));
-        }
-      }
+          "../../../uploads/document",
+          path.basename(docex.docex_file),
+        ),
+      );
     }
 
-    // 3. ค้นหาและลบไฟล์ของ docExport ที่เกี่ยวข้อง (ถ้ามี)
-    const docExports = await prisma.docExport.findMany({
-      where: { docexId: Number(docexternalId) },
-    });
+    for (const item of [...docexLogs, ...docexTrackings]) {
+      if (item.docexlog_file) {
+        filesToDelete.add(
+          path.join(
+            __dirname,
+            "../../../uploads/documentlog",
+            path.basename(item.docexlog_file),
+          ),
+        );
+      }
+    }
 
     for (const exp of docExports) {
       if (exp.export_file) {
-        const expFilePath = path.join(
-          __dirname,
-          "../../../uploads/docexport",
-          exp.export_file
+        filesToDelete.add(
+          path.join(
+            __dirname,
+            "../../../uploads/docexport",
+            path.basename(exp.export_file),
+          ),
         );
-        if (!deletedFiles.has(exp.export_file) && fsSync.existsSync(expFilePath)) {
-          deletedFiles.add(exp.export_file);
-          await fs.unlink(expFilePath).catch((err) => console.error("Error deleting export file:", err.message));
-        }
       }
     }
 
-    // 4. ลบข้อมูลในฐานข้อมูล (DocExport, DocexLog, DocexTracking, DocExternal)
-    await prisma.$transaction([
-      prisma.docExport.deleteMany({
-        where: { docexId: Number(docexternalId) },
-      }),
-      prisma.docexLog.deleteMany({
-        where: { docexId: Number(docexternalId) },
-      }),
-      prisma.docexTracking.deleteMany({
-        where: { docexId: Number(docexternalId) },
-      }),
-      prisma.docExternal.delete({
-        where: {
-          id: Number(docexternalId),
-        },
-      }),
-    ]);
+    if (filesToDelete.size > 0) {
+      await Promise.allSettled([...filesToDelete].map(safeUnlink));
+    }
 
-    res.status(200).json({ message: "Document deleted successfully!" });
+    return res.status(200).json({ message: "Document deleted successfully!" });
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    if (err.code === "P2025") {
+      return res.status(404).json({ message: "Document not found" });
+    }
+    console.error("Error deleting document:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

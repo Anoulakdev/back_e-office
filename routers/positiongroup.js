@@ -7,7 +7,6 @@ const { list, getById } = require("../controllers/positiongroupController");
 const { auth } = require("../middleware/auth");
 
 router.get("/positiongroups", auth, list);
-
-router.get("/positiongroups/:posgroudId", auth, getById);
+router.get("/positiongroups/:posgroupId", auth, getById);
 
 module.exports = router;

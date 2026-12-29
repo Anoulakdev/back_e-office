@@ -10,16 +10,12 @@ const {
   remove,
 } = require("../controllers/rolemenuController");
 // middleware
-const { auth } = require("../middleware/auth");
+const { auth, checkRole } = require("../middleware/auth");
 
 router.get("/rolemenus", auth, list);
-
 router.get("/rolemenus/:rolemenuId", auth, getById);
-
-router.post("/rolemenus", auth, create);
-
-router.put("/rolemenus/:rolemenuId", auth, update);
-
-router.delete("/rolemenus/:rolemenuId", auth, remove);
+router.post("/rolemenus", auth, checkRole([1]), create);
+router.put("/rolemenus/:rolemenuId", auth, checkRole([1]), update);
+router.delete("/rolemenus/:rolemenuId", auth, checkRole([1]), remove);
 
 module.exports = router;

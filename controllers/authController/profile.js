@@ -1,20 +1,21 @@
 const prisma = require("../../prisma/prisma");
-const bcrypt = require("bcrypt");
-const jwt = require("jsonwebtoken");
 
 module.exports = async (req, res) => {
   try {
-    // Ensure the JWT middleware has populated req.user with the user's ID
-    if (!req.user) {
+    if (!req.user?.id) {
       return res.status(401).json({ message: "User not authenticated" });
     }
 
-    // Fetch the user data from the database using Prisma
     const user = await prisma.user.findUnique({
-      where: {
-        id: req.user.id, // Use the user ID from the decoded token
-      },
-      include: {
+      where: { id: req.user.id },
+      select: {
+        id: true,
+        status: true,
+        employee_code: true,
+        employeeId: true,
+        rankId: true,
+        roleId: true,
+        createdById: true,
         rank: true,
         role: true,
         employee: {
@@ -30,18 +31,19 @@ module.exports = async (req, res) => {
       },
     });
 
-    // If the user does not exist, return a 404 error
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    // Exclude sensitive fields (username, password)
-    const { username, password, createdAt, updatedAt, ...filteredUser } = user;
+    if (user.status !== "A") {
+      return res.status(403).json({
+        message: "ລະ​ຫັດ​ຂອງ​ທ່ານ​ໄດ້​ຖືກ​ປິດ​ການ​ໃຊ້​ງານ",
+      });
+    }
 
-    // Respond with the filtered user data
-    res.json(filteredUser);
+    return res.json(user);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: "Server error" });
+    return res.status(500).json({ message: "Server error" });
   }
 };

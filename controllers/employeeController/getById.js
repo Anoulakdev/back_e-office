@@ -2,12 +2,17 @@ const prisma = require("../../prisma/prisma");
 
 module.exports = async (req, res) => {
   try {
-    const { emp_code } = req.params;
+    const emp_code =
+      typeof req.params?.emp_code === "string"
+        ? req.params.emp_code.trim()
+        : "";
+
+    if (!emp_code) {
+      return res.status(400).json({ message: "Invalid emp_code" });
+    }
 
     const employee = await prisma.employee.findUnique({
-      where: {
-        emp_code: emp_code,
-      },
+      where: { emp_code },
       include: {
         user: {
           select: {
@@ -26,10 +31,9 @@ module.exports = async (req, res) => {
       return res.status(404).json({ message: "employee not found" });
     }
 
-    res.json(employee);
+    return res.json(employee);
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching employee:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

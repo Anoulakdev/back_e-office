@@ -14,17 +14,23 @@ const {
   remove,
 } = require("../controllers/userController");
 // middleware
-const { auth } = require("../middleware/auth");
+const { auth, checkRole } = require("../middleware/auth");
 
 const upload = multer();
 
-router.get("/users", auth, list);
+router.get("/users", auth, checkRole([1, 5]), list);
 router.get("/users/organize", auth, listorganize);
 router.get("/users/internalorganize", auth, listinternalorganize);
-router.get("/users/:userId", auth, getById);
-router.post("/users", auth, upload.none(), create);
-router.put("/users/:userId", auth, upload.none(), update);
-router.put("/users/updatestatus/:userId", auth, upload.none(), updateStatus);
-router.delete("/users/:userId", auth, remove);
+router.get("/users/:userId", auth, checkRole([1, 5]), getById);
+router.post("/users", auth, checkRole([1, 5]), upload.none(), create);
+router.put("/users/:userId", auth, checkRole([1, 5]), upload.none(), update);
+router.put(
+  "/users/updatestatus/:userId",
+  auth,
+  checkRole([1, 5]),
+  upload.none(),
+  updateStatus,
+);
+router.delete("/users/:userId", auth, checkRole([1, 5]), remove);
 
 module.exports = router;

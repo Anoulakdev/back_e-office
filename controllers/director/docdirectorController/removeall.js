@@ -1,22 +1,35 @@
 const fs = require("fs").promises;
-const fsSync = require("fs");
 const path = require("path");
 const prisma = require("../../../prisma/prisma");
 
+const safeUnlink = async (filePath) => {
+  try {
+    await fs.unlink(filePath);
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      console.error(`Error deleting file ${filePath}:`, err.message);
+    }
+  }
+};
+
 module.exports = async (req, res) => {
   try {
-    const { docdirectorIds } = req.body;
+    const { docdirectorIds } = req.body || {};
 
-    if (!docdirectorIds || !Array.isArray(docdirectorIds) || docdirectorIds.length === 0) {
+    if (!Array.isArray(docdirectorIds) || docdirectorIds.length === 0) {
       return res.status(400).json({
         message: "docdirectorIds must be a non-empty array",
       });
     }
 
-    // แปลงค่าเป็นตัวเลขและกรองเฉพาะ ID ที่ถูกต้อง
-    const targetIds = docdirectorIds
-      .map((id) => Number(id))
-      .filter((id) => !isNaN(id) && id > 0);
+    // แปลงเป็นจำนวนเต็มบวกและตัด ID ซ้ำ
+    const targetIds = [
+      ...new Set(
+        docdirectorIds
+          .map((id) => Number(id))
+          .filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    ];
 
     if (targetIds.length === 0) {
       return res.status(400).json({
@@ -24,77 +37,83 @@ module.exports = async (req, res) => {
       });
     }
 
-    const deletedFiles = new Set(); // ป้องกันการลบไฟล์ซ้ำ
-    let deletedCount = 0;
+    // 1. ค้นหาเอกสารที่มีอยู่จริงแบบ Batch (select เฉพาะ id และชื่อไฟล์)
+    const existingDocs = await prisma.docDirector.findMany({
+      where: { id: { in: targetIds } },
+      select: { id: true, docdt_file: true },
+    });
 
-    // วน Loop ลบแต่ละ docinternalId
-    for (const id of targetIds) {
-      const docdt = await prisma.docDirector.findUnique({
-        where: { id },
+    if (existingDocs.length === 0) {
+      return res.status(200).json({
+        message: "Deleted 0 documents successfully!",
+        deletedCount: 0,
       });
-
-      if (!docdt) {
-        continue; // ถ้าไม่พบเอกสารนี้ ให้ข้ามไป
-      }
-
-      // 1. ลบไฟล์เอกสารของ docInternal แบบ Non-blocking
-      if (docdt.docdt_file) {
-        const filedocPath = path.join(
-          __dirname,
-          "../../../uploads/document",
-          docdt.docdt_file
-        );
-        if (!deletedFiles.has(filedocPath) && fsSync.existsSync(filedocPath)) {
-          deletedFiles.add(filedocPath);
-          await fs.unlink(filedocPath).catch((fileErr) => {
-            console.error(`Error deleting file ${filedocPath}:`, fileErr.message);
-          });
-        }
-      }
-
-      // 2. ค้นหาและลบไฟล์แนบของ docinLog ที่เกี่ยวข้อง
-      const docdtLogs = await prisma.docdtLog.findMany({
-        where: { docdtId: id },
-      });
-
-      for (const log of docdtLogs) {
-        if (log.docdtlog_file) {
-          const logFilePath = path.join(
-            __dirname,
-            "../../../uploads/documentlog",
-            log.docdtlog_file
-          );
-          if (!deletedFiles.has(logFilePath) && fsSync.existsSync(logFilePath)) {
-            deletedFiles.add(logFilePath);
-            await fs.unlink(logFilePath).catch((fileErr) => {
-              console.error(`Error deleting log file ${logFilePath}:`, fileErr.message);
-            });
-          }
-        }
-      }
-
-      // 3. ลบข้อมูลในฐานข้อมูล (Logs, Tracking, DocInternal)
-      await prisma.$transaction([
-        prisma.docdtLog.deleteMany({
-          where: { docdtId: id },
-        }),
-        prisma.docdtTracking.deleteMany({
-          where: { docdtId: id },
-        }),
-        prisma.docDirector.delete({
-          where: { id },
-        }),
-      ]);
-
-      deletedCount++;
     }
 
-    res.status(200).json({
-      message: `Deleted ${deletedCount} documents successfully!`,
-      deletedCount,
+    const existingIds = existingDocs.map((d) => d.id);
+
+    // 2. ดึงเฉพาะชื่อไฟล์แนบจาก Log และ Tracking พร้อมกันแบบ Parallel
+    const [docdtLogs, docdtTrackings] = await Promise.all([
+      prisma.docdtLog.findMany({
+        where: { docdtId: { in: existingIds }, docdtlog_file: { not: null } },
+        select: { docdtlog_file: true },
+      }),
+      prisma.docdtTracking.findMany({
+        where: { docdtId: { in: existingIds }, docdtlog_file: { not: null } },
+        select: { docdtlog_file: true },
+      }),
+    ]);
+
+    // 3. ลบข้อมูลทั้งหมดในฐานข้อมูลใน Transaction เดียว
+    const [, , deletedDocs] = await prisma.$transaction([
+      prisma.docdtLog.deleteMany({
+        where: { docdtId: { in: existingIds } },
+      }),
+      prisma.docdtTracking.deleteMany({
+        where: { docdtId: { in: existingIds } },
+      }),
+      prisma.docDirector.deleteMany({
+        where: { id: { in: existingIds } },
+      }),
+    ]);
+
+    // 4. ลบไฟล์บน Disk แบบ Parallel หลังจากลบ DB สำเร็จแล้วเท่านั้น
+    const filesToDelete = new Set();
+
+    for (const doc of existingDocs) {
+      if (doc.docdt_file) {
+        filesToDelete.add(
+          path.join(
+            __dirname,
+            "../../../uploads/document",
+            path.basename(doc.docdt_file),
+          ),
+        );
+      }
+    }
+
+    for (const item of [...docdtLogs, ...docdtTrackings]) {
+      if (item.docdtlog_file) {
+        filesToDelete.add(
+          path.join(
+            __dirname,
+            "../../../uploads/documentlog",
+            path.basename(item.docdtlog_file),
+          ),
+        );
+      }
+    }
+
+    if (filesToDelete.size > 0) {
+      await Promise.allSettled([...filesToDelete].map(safeUnlink));
+    }
+
+    return res.status(200).json({
+      message: `Deleted ${deletedDocs.count} documents successfully!`,
+      deletedCount: deletedDocs.count,
     });
   } catch (err) {
     console.error("Error in removeall:", err);
-    res.status(500).json({ message: "Server Error", error: err.message });
+    return res.status(500).json({ message: "Server Error" });
   }
 };

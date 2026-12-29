@@ -3,13 +3,24 @@ const moment = require("moment-timezone");
 
 module.exports = async (req, res) => {
   try {
-    const { userId } = req.params;
+    const userIdNum = Number(req.params.userId);
+    if (!req.params.userId || !Number.isInteger(userIdNum) || userIdNum <= 0) {
+      return res.status(400).json({ message: "Invalid userId" });
+    }
 
     const user = await prisma.user.findUnique({
-      where: {
-        id: Number(userId),
-      },
-      include: {
+      where: { id: userIdNum },
+      select: {
+        id: true,
+        username: true,
+        status: true,
+        employee_code: true,
+        employeeId: true,
+        rankId: true,
+        roleId: true,
+        createdById: true,
+        createdAt: true,
+        updatedAt: true,
         rank: true,
         role: true,
         employee: {
@@ -19,6 +30,7 @@ module.exports = async (req, res) => {
             division: true,
             office: true,
             unit: true,
+            subunit: true,
           },
         },
       },
@@ -46,10 +58,9 @@ module.exports = async (req, res) => {
         : null,
     };
 
-    res.json(formattedUser);
+    return res.json(formattedUser);
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching user by id:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

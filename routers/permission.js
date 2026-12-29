@@ -10,16 +10,12 @@ const {
   remove,
 } = require("../controllers/permissionController");
 // middleware
-const { auth } = require("../middleware/auth");
+const { auth, checkRole } = require("../middleware/auth");
 
 router.get("/permissions", auth, list);
-
 router.get("/permissions/:permissionId", auth, getById);
-
-router.post("/permissions", auth, create);
-
-router.put("/permissions/:permissionId", auth, update);
-
-router.delete("/permissions/:permissionId", auth, remove);
+router.post("/permissions", auth, checkRole([1]), create);
+router.put("/permissions/:permissionId", auth, checkRole([1]), update);
+router.delete("/permissions/:permissionId", auth, checkRole([1]), remove);
 
 module.exports = router;

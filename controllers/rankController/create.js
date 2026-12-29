@@ -1,26 +1,58 @@
 const prisma = require("../../prisma/prisma");
+
+const isIdSequenceCollision = (err) => {
+  if (err?.code !== "P2002") return false;
+  const target = err.meta?.target;
+  if (Array.isArray(target)) return target.includes("id");
+  return typeof target === "string" && target.includes("id");
+};
+
 module.exports = async (req, res) => {
   try {
-    const { rank_name } = req.body;
+    const rank_name =
+      typeof req.body?.rank_name === "string" ? req.body.rank_name.trim() : "";
 
-    // Validate input fields
-    if (!rank_name) {
+    if (!rank_name || rank_name.length > 255) {
       return res.status(400).json({ message: "Invalid input fields" });
     }
 
-    // Create new user in the database
-    const newrank = await prisma.rank.create({
-      data: {
-        rank_name,
+    const existing = await prisma.rank.findFirst({
+      where: {
+        rank_name: { equals: rank_name, mode: "insensitive" },
       },
+      select: { id: true },
     });
 
-    res.json({
+    if (existing) {
+      return res.status(409).json({ message: "rank already exists" });
+    }
+
+    const data = { rank_name };
+
+    let newRank;
+    try {
+      newRank = await prisma.rank.create({ data });
+    } catch (createErr) {
+      if (isIdSequenceCollision(createErr)) {
+        await prisma.$queryRaw`
+          SELECT setval(
+            pg_get_serial_sequence('"Rank"', 'id'),
+            COALESCE((SELECT MAX(id) FROM "Rank"), 1),
+            true
+          )::text
+        `;
+        newRank = await prisma.rank.create({ data });
+      } else {
+        throw createErr;
+      }
+    }
+
+    return res.status(201).json({
       message: "rank created successfully!",
-      data: newrank,
+      data: newRank,
     });
   } catch (err) {
-    console.error("Server error:", err);
-    res.status(500).json({ message: "Server Error", error: err.message });
+    console.error("Error creating rank:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

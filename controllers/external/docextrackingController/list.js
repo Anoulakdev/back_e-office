@@ -1,29 +1,25 @@
-const fs = require("fs");
 const prisma = require("../../../prisma/prisma");
-const multer = require("multer");
-const path = require("path");
 const moment = require("moment-timezone");
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, "./uploads/documentlog");
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
-  },
-});
-
-const upload = multer({ storage: storage }).single("docexlog_file");
 
 module.exports = async (req, res) => {
   try {
-    const { selectDateStart, selectDateEnd, doctypeId } = req.query;
+    const {
+      selectDateStart,
+      selectDateEnd,
+      doctypeId,
+      page = 1,
+      limit = 10,
+    } = req.query;
+
+    const pageNumber = Math.max(1, parseInt(page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
+    const skip = (pageNumber - 1) * pageSize;
+    const take = pageSize;
+
     const where = {};
 
     if (selectDateStart && selectDateEnd) {
       const startDate = new Date(`${selectDateStart}T00:00:00+07:00`);
-
       const endDate = new Date(`${selectDateEnd}T23:59:59+07:00`);
 
       where.createdAt = {
@@ -46,85 +42,96 @@ module.exports = async (req, res) => {
       };
     }
 
-    const doctrackings = await prisma.docexTracking.findMany({
-      where,
-      include: {
-        docstatus: true,
-        docexternal: {
-          include: {
-            outsider: true,
-            priority: true,
-            doctype: true,
-            creator: {
-              select: {
-                username: true,
-                rankId: true,
-                roleId: true,
-                employee: {
-                  select: {
-                    first_name: true,
-                    last_name: true,
-                    emp_code: true,
-                    status: true,
-                    gender: true,
-                    tel: true,
-                    email: true,
-                    empimg: true,
-                    posId: true,
-                    department: true,
-                    division: true,
-                    office: true,
-                    unit: true,
+    const [doctrackings, total] = await Promise.all([
+      prisma.docexTracking.findMany({
+        where,
+        skip,
+        take,
+        include: {
+          docstatus: true,
+          docexternal: {
+            include: {
+              outsider: true,
+              priority: true,
+              doctype: true,
+              creator: {
+                select: {
+                  username: true,
+                  rankId: true,
+                  roleId: true,
+                  employee: {
+                    select: {
+                      first_name: true,
+                      last_name: true,
+                      emp_code: true,
+                      status: true,
+                      gender: true,
+                      tel: true,
+                      email: true,
+                      empimg: true,
+                      posId: true,
+                      department: true,
+                      division: true,
+                      office: true,
+                      unit: true,
+                    },
                   },
                 },
               },
             },
           },
-        },
-        assigner: {
-          select: {
-            username: true,
-            employee: {
-              select: {
-                first_name: true,
-                last_name: true,
-                gender: true,
-                tel: true,
+          assigner: {
+            select: {
+              username: true,
+              employee: {
+                select: {
+                  first_name: true,
+                  last_name: true,
+                  gender: true,
+                  tel: true,
+                },
               },
             },
           },
-        },
-        receiver: {
-          select: {
-            username: true,
-            roleId: true,
+          receiver: {
+            select: {
+              username: true,
+              roleId: true,
+            },
           },
         },
-      },
-      orderBy: {
-        createdAt: "desc",
-      },
-    });
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      }),
+      prisma.docexTracking.count({ where }),
+    ]);
 
     // Format dates
     const formattedDocs = doctrackings.map((doc) => ({
       ...doc,
       createdAt: moment(doc.createdAt).tz("Asia/Vientiane").format(),
       updatedAt: moment(doc.updatedAt).tz("Asia/Vientiane").format(),
-      docexternal: {
-        ...doc.docexternal,
-        createdAt: moment(doc.docexternal.createdAt)
-          .tz("Asia/Vientiane")
-          .format(),
-        updatedAt: moment(doc.docexternal.updatedAt)
-          .tz("Asia/Vientiane")
-          .format(),
-      },
+      docexternal: doc.docexternal
+        ? {
+            ...doc.docexternal,
+            createdAt: moment(doc.docexternal.createdAt)
+              .tz("Asia/Vientiane")
+              .format(),
+            updatedAt: moment(doc.docexternal.updatedAt)
+              .tz("Asia/Vientiane")
+              .format(),
+          }
+        : null,
     }));
 
-    res.status(200).json(formattedDocs);
+    return res.status(200).json({
+      total,
+      page: pageNumber,
+      limit: pageSize,
+      totalPages: Math.ceil(total / pageSize),
+      formattedDocs,
+    });
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error(err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

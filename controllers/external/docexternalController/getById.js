@@ -1,29 +1,18 @@
-const fs = require("fs");
-const prisma = require("../../../prisma/prisma");
-const multer = require("multer");
-const path = require("path");
 const moment = require("moment-timezone");
+const prisma = require("../../../prisma/prisma");
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, "./uploads/document");
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
-  },
-});
-
-const upload = multer({ storage: storage }).single("docex_file");
+const formatDate = (date) =>
+  date ? moment(date).tz("Asia/Vientiane").format() : null;
 
 module.exports = async (req, res) => {
   try {
-    const { docexternalId } = req.params;
+    const idNum = Number(req.params.docexternalId);
+    if (!req.params.docexternalId || !Number.isInteger(idNum) || idNum <= 0) {
+      return res.status(400).json({ message: "Invalid docexternalId" });
+    }
 
     const docex = await prisma.docExternal.findUnique({
-      where: {
-        id: Number(docexternalId),
-      },
+      where: { id: idNum },
       include: {
         priority: true,
         doctype: true,
@@ -54,6 +43,7 @@ module.exports = async (req, res) => {
           },
         },
         docexlogs: {
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           include: {
             docstatus: true,
             assigner: {
@@ -91,17 +81,13 @@ module.exports = async (req, res) => {
       return res.status(404).json({ message: "document not found" });
     }
 
-    // Format dates
-    const formattedDocs = {
+    return res.json({
       ...docex,
-      createdAt: moment(docex.createdAt).tz("Asia/Vientiane").format(),
-      updatedAt: moment(docex.updatedAt).tz("Asia/Vientiane").format(),
-    };
-
-    res.json(formattedDocs);
+      createdAt: formatDate(docex.createdAt),
+      updatedAt: formatDate(docex.updatedAt),
+    });
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching docexternal:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

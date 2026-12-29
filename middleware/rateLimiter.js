@@ -1,56 +1,67 @@
 const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const jwt = require("jsonwebtoken");
 
+const parsePositiveInt = (val, fallback) => {
+  const parsed = parseInt(val, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const getClientIp = (req) =>
+  ipKeyGenerator(req.ip || req.socket?.remoteAddress || "unknown");
+
 /**
  * Helper to identify the user making the request
- * Priority: req.user.username -> Decoded JWT from Authorization header -> IP Address (with IPv6 support)
+ * Priority: req.user.username -> Verified JWT from Authorization header -> Client IP (IPv4/IPv6 safe)
  */
 const getUserIdentifier = (req) => {
   if (req.user?.username) {
     return `user_${req.user.username}`;
   }
+
   const authHeader = req.headers?.authorization || req.header?.("authorization");
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    try {
-      const token = authHeader.split(" ")[1];
-      const decoded = jwt.decode(token);
-      if (decoded?.username) {
-        return `user_${decoded.username}`;
+  if (typeof authHeader === "string") {
+    const [scheme, token] = authHeader.split(" ");
+    if (/^Bearer$/i.test(scheme) && token) {
+      try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        if (decoded?.username) {
+          return `user_${decoded.username}`;
+        }
+        if (decoded?.id) {
+          return `user_${decoded.id}`;
+        }
+      } catch {
+        // Invalid or expired token -> fallback to IP
       }
-      if (decoded?.id) {
-        return `user_${decoded.id}`;
-      }
-    } catch {
-      // Fallback to IP if decoding fails
     }
   }
-  return ipKeyGenerator(req);
+
+  return getClientIp(req);
 };
 
 /**
  * Rate limiter specifically for authentication endpoints (Login, Password changes, etc.)
- * Limits failed attempts per targeted user account (or per IP if username not provided).
+ * Limits failed attempts per (IP + targeted user account) to prevent brute-force & account-lockout DoS.
  */
 const authLimiter = rateLimit({
-  windowMs: process.env.AUTH_RATE_LIMIT_WINDOW_MS
-    ? parseInt(process.env.AUTH_RATE_LIMIT_WINDOW_MS, 10)
-    : 1 * 60 * 1000, // 1 minute default
-  max: process.env.AUTH_RATE_LIMIT_MAX
-    ? parseInt(process.env.AUTH_RATE_LIMIT_MAX, 10)
-    : 30, // 30 failed attempts per user/minute
-  skipSuccessfulRequests: true, // Only count failed attempts; successful logins won't consume rate limit quota
+  windowMs: parsePositiveInt(
+    process.env.AUTH_RATE_LIMIT_WINDOW_MS,
+    1 * 60 * 1000,
+  ),
+  max: parsePositiveInt(process.env.AUTH_RATE_LIMIT_MAX, 30),
+  skipSuccessfulRequests: true,
   keyGenerator: (req) => {
-    // แยกนับโควต้าต่อ User ตาม Username ที่พยายามล็อกอิน
+    const ip = getClientIp(req);
     if (req.user?.username) {
-      return `auth_${req.user.username}`;
+      return `auth_${ip}_${req.user.username}`;
     }
-    if (req.body?.username) {
-      return `auth_${String(req.body.username).trim().toLowerCase()}`;
+    if (typeof req.body?.username === "string" && req.body.username.trim()) {
+      return `auth_${ip}_${req.body.username.trim().toLowerCase()}`;
     }
-    return ipKeyGenerator(req);
+    return `auth_${ip}`;
   },
-  standardHeaders: true, // Return rate limit info in `RateLimit-*` headers
-  legacyHeaders: false, // Disable `X-RateLimit-*` headers
+  standardHeaders: true,
+  legacyHeaders: false,
   message: {
     status: 429,
     message:
@@ -66,12 +77,11 @@ const authLimiter = rateLimit({
  * Limits requests per authenticated user (or per IP for guest/unauthenticated traffic)
  */
 const apiLimiter = rateLimit({
-  windowMs: process.env.API_RATE_LIMIT_WINDOW_MS
-    ? parseInt(process.env.API_RATE_LIMIT_WINDOW_MS, 10)
-    : 1 * 60 * 1000, // 1 minute window
-  max: process.env.API_RATE_LIMIT_MAX
-    ? parseInt(process.env.API_RATE_LIMIT_MAX, 10)
-    : 500, // 500 requests/min per user (very generous for active users, protects against spam)
+  windowMs: parsePositiveInt(
+    process.env.API_RATE_LIMIT_WINDOW_MS,
+    1 * 60 * 1000,
+  ),
+  max: parsePositiveInt(process.env.API_RATE_LIMIT_MAX, 500),
   keyGenerator: (req) => getUserIdentifier(req),
   standardHeaders: true,
   legacyHeaders: false,

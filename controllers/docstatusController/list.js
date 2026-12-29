@@ -1,11 +1,14 @@
 const prisma = require("../../prisma/prisma");
+
 module.exports = async (req, res) => {
   try {
-    const docstatus = await prisma.docStatus.findMany();
+    const docstatus = await prisma.docStatus.findMany({
+      orderBy: { id: "asc" },
+    });
 
-    res.json(docstatus);
+    return res.json(docstatus);
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error listing docstatus:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

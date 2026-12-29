@@ -1,170 +1,213 @@
 const prisma = require("../../prisma/prisma");
 
+const ALLOWED_ROLES = [2, 6, 7, 8];
+
+const toPositiveInt = (val) => {
+  if (
+    val === undefined ||
+    val === null ||
+    val === "" ||
+    val === "null" ||
+    val === "undefined"
+  ) {
+    return null;
+  }
+  const num = Number(val);
+  return Number.isInteger(num) && num > 0 ? num : null;
+};
+
+// แปลง doctypeId รองรับทั้งค่าเดียว (1) และหลายค่า ([1,2], "1,2", array)
+const parseIdFilter = (raw) => {
+  if (
+    raw === undefined ||
+    raw === null ||
+    raw === "" ||
+    raw === "null" ||
+    raw === "undefined"
+  ) {
+    return undefined;
+  }
+
+  let tokens = [];
+  if (Array.isArray(raw)) {
+    tokens = raw.flatMap((v) => String(v).split(","));
+  } else {
+    const str = String(raw).trim();
+    if (!str) return undefined;
+    if (str.startsWith("[") && str.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(str);
+        tokens = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {
+        tokens = str.slice(1, -1).split(",");
+      }
+    } else {
+      tokens = str.split(",");
+    }
+  }
+
+  const ids = [
+    ...new Set(
+      tokens
+        .map((v) => Number(String(v).trim()))
+        .filter((n) => Number.isInteger(n) && n > 0),
+    ),
+  ];
+
+  if (ids.length === 1) return ids[0];
+  if (ids.length > 1) return { in: ids };
+  return undefined;
+};
+
+// นับจำนวนเอกสาร (ไม่ซ้ำ) โดยอิงจากวันที่เอกสารเข้ามาหาหน่วยงานเป็นครั้งแรก (MIN(createdAt))
+const countFirstIncomingDocs = async (
+  model,
+  docKey,
+  relationKey,
+  baseWhere,
+  doctypeFilter,
+  dateRange,
+) => {
+  const where = {
+    ...baseWhere,
+    ...(doctypeFilter !== undefined && {
+      [relationKey]: { doctypeId: doctypeFilter },
+    }),
+  };
+
+  const groups = await model.groupBy({
+    by: [docKey],
+    where,
+    ...(dateRange
+      ? {
+          having: {
+            createdAt: {
+              _min: {
+                gte: dateRange.gte,
+                lte: dateRange.lte,
+              },
+            },
+          },
+        }
+      : {}),
+  });
+
+  return groups.length;
+};
+
 module.exports = async (req, res) => {
   try {
-    const { selectDateStart, selectDateEnd } = req.query;
-
-    let where = {};
-
-    if (selectDateStart && selectDateEnd) {
-      where.createdAt = {
-        gte: new Date(`${selectDateStart}T00:00:00+07:00`),
-        lte: new Date(`${selectDateEnd}T23:59:59+07:00`),
-      };
-    }
-
     const user = req.user;
-    const roleId = user?.roleId ? Number(user.roleId) : null;
+    const roleId = toPositiveInt(user?.roleId);
 
-    if ([2, 3, 4, 11].includes(roleId)) {
-      // แบบเดิม: เห็นทั้งหมด ไม่ต้อง filter เพิ่ม (แสดงทั้ง department, division และ office)
-    } else if (roleId === 6) {
-      const departmentId = user?.employee?.departmentId || user?.departmentId;
-      if (departmentId) {
-        where.departmentId = Number(departmentId);
-      }
-    } else if (roleId === 7) {
-      const divisionId = user?.employee?.divisionId || user?.divisionId;
-      if (divisionId) {
-        where.divisionId = Number(divisionId);
-      }
-    } else if (roleId === 8) {
-      const officeId = user?.employee?.officeId || user?.officeId;
-      if (officeId) {
-        where.officeId = Number(officeId);
-      }
-    } else if ([9, 10].includes(roleId)) {
-      if (user?.username) {
-        where.receiverCode = user.username;
-      }
+    // อนุญาตเฉพาะ user.roleId = 2, 6, 7, 8 เท่านั้น
+    if (!roleId || !ALLOWED_ROLES.includes(roleId)) {
+      return res.status(403).json({
+        message: "ທ່ານບໍ່ມີສິດເຂົ້າເຖິງລາຍງານນີ້",
+      });
     }
 
-    // 🔥 function หลัก
-    const countDivisionFromLogs = (logs, docKey) => {
-      const uniqueMap = new Map();
+    const baseWhere = { roleId };
 
-      logs.forEach((log) => {
-        if (!log.divisionId && !log.officeId) return;
+    if (roleId === 2) {
+      // roleId = 2 (ຫ້ອງການໄຟຟ້າລາວ) มี rankId เป็น null จึงไม่กรอง rankId และไม่จำกัดฝ่าย
+    } else {
+      baseWhere.rankId = 1;
 
-        const key = `${log[docKey]}-${log.divisionId}-${log.departmentId}-${log.officeId || "no-office"}`;
-
-        // กันซ้ำ doc + division + department + office
-        if (!uniqueMap.has(key)) {
-          uniqueMap.set(key, {
-            officeId: log.officeId || null,
-            office_name: log.officeId
-              ? log.office?.office_name || "Unknown"
-              : null,
-            divisionId: log.divisionId || null,
-            division_name: log.division?.division_name || "Unknown",
-            departmentId: log.departmentId || null,
-            department_name: log.department?.department_name || "Unknown",
+      if (roleId === 6) {
+        const departmentId = toPositiveInt(
+          user?.employee?.departmentId ?? user?.departmentId,
+        );
+        if (!departmentId) {
+          return res.json({
+            Externals: 0,
+            Internals: 0,
+            Directors: 0,
+            total: 0,
           });
         }
-      });
-
-      const result = {};
-
-      uniqueMap.forEach((item) => {
-        const {
-          officeId,
-          office_name,
-          divisionId,
-          division_name,
-          departmentId,
-          department_name,
-        } = item;
-
-        const groupKey = `${officeId || "no-office"}-${divisionId}-${departmentId}`;
-
-        if (!result[groupKey]) {
-          result[groupKey] = {
-            officeId,
-            office_name,
-            divisionId,
-            division_name,
-            departmentId,
-            department_name,
-            count: 0,
-          };
+        baseWhere.departmentId = departmentId;
+      } else if (roleId === 7) {
+        const divisionId = toPositiveInt(
+          user?.employee?.divisionId ?? user?.divisionId,
+        );
+        if (!divisionId) {
+          return res.json({
+            Externals: 0,
+            Internals: 0,
+            Directors: 0,
+            total: 0,
+          });
         }
+        baseWhere.divisionId = divisionId;
+      } else if (roleId === 8) {
+        const officeId = toPositiveInt(
+          user?.employee?.officeId ?? user?.officeId,
+        );
+        if (!officeId) {
+          return res.json({
+            Externals: 0,
+            Internals: 0,
+            Directors: 0,
+            total: 0,
+          });
+        }
+        baseWhere.officeId = officeId;
+      }
+    }
 
-        result[groupKey].count += 1;
-      });
+    const { selectDateStart, selectDateEnd } = req.query || {};
+    const rawDoctypeId = req.query?.doctypeId ?? req.query?.["doctypeId[]"];
+    const doctypeFilter = parseIdFilter(rawDoctypeId);
 
-      // ✅ sort ตาม officeId, divisionId, departmentId
-      return Object.values(result).sort(
-        (a, b) =>
-          (a.officeId || 0) - (b.officeId || 0) ||
-          (a.divisionId || 0) - (b.divisionId || 0) ||
-          (a.departmentId || 0) - (b.departmentId || 0),
-      );
-    };
+    let dateRange = null;
+    if (selectDateStart && selectDateEnd) {
+      const startDate = new Date(`${selectDateStart}T00:00:00+07:00`);
+      const endDate = new Date(`${selectDateEnd}T23:59:59+07:00`);
 
-    const [exLogs, inLogs, dtLogs] = await Promise.all([
-      prisma.docexLog.findMany({
-        where,
-        select: {
-          docexId: true,
-          departmentId: true,
-          department: {
-            select: { department_name: true },
-          },
-          divisionId: true,
-          division: {
-            select: { division_name: true },
-          },
-          officeId: true,
-          office: {
-            select: { office_name: true },
-          },
-        },
-      }),
-      prisma.docinLog.findMany({
-        where,
-        select: {
-          docinId: true,
-          departmentId: true,
-          department: {
-            select: { department_name: true },
-          },
-          divisionId: true,
-          division: {
-            select: { division_name: true },
-          },
-          officeId: true,
-          office: {
-            select: { office_name: true },
-          },
-        },
-      }),
-      prisma.docdtLog.findMany({
-        where,
-        select: {
-          docdtId: true,
-          departmentId: true,
-          department: {
-            select: { department_name: true },
-          },
-          divisionId: true,
-          division: {
-            select: { division_name: true },
-          },
-          officeId: true,
-          office: {
-            select: { office_name: true },
-          },
-        },
-      }),
+      if (
+        !Number.isNaN(startDate.getTime()) &&
+        !Number.isNaN(endDate.getTime())
+      ) {
+        dateRange = { gte: startDate, lte: endDate };
+      }
+    }
+
+    const [Externals, Internals, Directors] = await Promise.all([
+      countFirstIncomingDocs(
+        prisma.docexLog,
+        "docexId",
+        "docexternal",
+        baseWhere,
+        doctypeFilter,
+        dateRange,
+      ),
+      countFirstIncomingDocs(
+        prisma.docinLog,
+        "docinId",
+        "docinternal",
+        baseWhere,
+        doctypeFilter,
+        dateRange,
+      ),
+      countFirstIncomingDocs(
+        prisma.docdtLog,
+        "docdtId",
+        "docdirector",
+        baseWhere,
+        doctypeFilter,
+        dateRange,
+      ),
     ]);
 
-    res.json({
-      Externals: countDivisionFromLogs(exLogs, "docexId"),
-      Internals: countDivisionFromLogs(inLogs, "docinId"),
-      Directors: countDivisionFromLogs(dtLogs, "docdtId"),
+    return res.json({
+      Externals,
+      Internals,
+      Directors,
+      total: Externals + Internals + Directors,
     });
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error generating indoc1 report:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

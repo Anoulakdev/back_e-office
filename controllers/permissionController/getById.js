@@ -1,22 +1,27 @@
 const prisma = require("../../prisma/prisma");
+
 module.exports = async (req, res) => {
   try {
-    const { permissionId } = req.params;
+    const permissionIdNum = Number(req.params.permissionId);
+    if (
+      !req.params.permissionId ||
+      !Number.isInteger(permissionIdNum) ||
+      permissionIdNum <= 0
+    ) {
+      return res.status(400).json({ message: "Invalid permissionId" });
+    }
 
     const permission = await prisma.permission.findUnique({
-      where: {
-        id: Number(permissionId),
-      },
+      where: { id: permissionIdNum },
     });
 
     if (!permission) {
       return res.status(404).json({ message: "permission not found" });
     }
 
-    res.json(permission);
+    return res.json(permission);
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching permission:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

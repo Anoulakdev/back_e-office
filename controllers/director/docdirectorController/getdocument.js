@@ -1,14 +1,18 @@
-const prisma = require("../../../prisma/prisma");
 const moment = require("moment-timezone");
+const prisma = require("../../../prisma/prisma");
+
+const formatDate = (date) =>
+  date ? moment(date).tz("Asia/Vientiane").format() : null;
 
 module.exports = async (req, res) => {
   try {
-    const { docdirectorId } = req.params;
+    const idNum = Number(req.params.docdirectorId);
+    if (!req.params.docdirectorId || !Number.isInteger(idNum) || idNum <= 0) {
+      return res.status(400).json({ message: "Invalid docdirectorId" });
+    }
 
     const docdt = await prisma.docDirector.findUnique({
-      where: {
-        id: Number(docdirectorId),
-      },
+      where: { id: idNum },
       select: {
         docdt_fileoriginal: true,
         docdt_file: true,
@@ -28,6 +32,16 @@ module.exports = async (req, res) => {
           },
         },
         docdtlogs: {
+          // กรองเฉพาะ log ที่มีข้อมูลไฟล์แนบตั้งแต่ใน DB
+          where: {
+            OR: [
+              { docdtlog_original: { not: null } },
+              { docdtlog_file: { not: null } },
+              { docdtlog_type: { not: null } },
+              { docdtlog_size: { not: null } },
+            ],
+          },
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           select: {
             docdtlog_original: true,
             docdtlog_file: true,
@@ -68,50 +82,29 @@ module.exports = async (req, res) => {
       return res.status(404).json({ message: "document not found" });
     }
 
-    // กรอง log ที่อย่างน้อย 1 ช่องไม่ null
-    const filteredLogs = docdt.docdtlogs.filter((log) => {
-      return (
-        log.docdtlog_original !== null ||
-        log.docdtlog_file !== null ||
-        log.docdtlog_type !== null ||
-        log.docdtlog_size !== null
-      );
-    });
-
-    // ลบ log ซ้ำกันตาม 4 field แรกเท่านั้น
+    // ลบ log ซ้ำตาม 4 ฟิลด์ไฟล์แนบ
     const uniqueMap = new Map();
-    filteredLogs.forEach((log) => {
-      const key = JSON.stringify({
-        docdtlog_original: log.docdtlog_original,
-        docdtlog_file: log.docdtlog_file,
-        docdtlog_type: log.docdtlog_type,
-        docdtlog_size: log.docdtlog_size,
-      });
+    for (const log of docdt.docdtlogs) {
+      const key = `${log.docdtlog_original ?? ""}\0${log.docdtlog_file ?? ""}\0${log.docdtlog_type ?? ""}\0${log.docdtlog_size ?? ""}`;
       if (!uniqueMap.has(key)) {
-        uniqueMap.set(key, log);
+        uniqueMap.set(key, {
+          ...log,
+          createdAt: formatDate(log.createdAt),
+        });
       }
-    });
+    }
 
-    // แปลงวันที่ createdAt ทีละ log เป็น timezone Asia/Vientiane
-    const uniqueLogs = Array.from(uniqueMap.values()).map((log) => ({
-      ...log,
-      createdAt: moment(log.createdAt).tz("Asia/Vientiane").format(),
-    }));
-
-    // สร้างผลลัพธ์สุดท้าย
-    const result = {
+    return res.json({
       docdt_fileoriginal: docdt.docdt_fileoriginal,
       docdt_file: docdt.docdt_file,
       docdt_filetype: docdt.docdt_filetype,
       docdt_filesize: docdt.docdt_filesize,
-      createdAt: moment(docdt.createdAt).tz("Asia/Vientiane").format(),
+      createdAt: formatDate(docdt.createdAt),
       creator: docdt.creator,
-      docdtlogs: uniqueLogs,
-    };
-
-    res.json(result);
+      docdtlogs: Array.from(uniqueMap.values()),
+    });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching docdirector documents:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

@@ -2,22 +2,44 @@ const prisma = require("../../prisma/prisma");
 
 module.exports = async (req, res) => {
   try {
-    const { belongId } = req.params;
-    const { name } = req.body;
+    const belongIdNum = Number(req.params.belongId);
+    if (
+      !req.params.belongId ||
+      !Number.isInteger(belongIdNum) ||
+      belongIdNum <= 0
+    ) {
+      return res.status(400).json({ message: "Invalid belongId" });
+    }
 
-    const updated = await prisma.belongTo.update({
+    const rawName = req.body?.name;
+    const name = typeof rawName === "string" ? rawName.trim() : "";
+    if (!name || name.length > 255) {
+      return res.status(400).json({ message: "Invalid input fields" });
+    }
+
+    const duplicate = await prisma.belongTo.findFirst({
       where: {
-        id: Number(belongId),
+        name: { equals: name, mode: "insensitive" },
+        id: { not: belongIdNum },
       },
-      data: {
-        name,
-      },
+      select: { id: true },
     });
 
-    res.json({ message: "Updated Success!! ", data: updated });
+    if (duplicate) {
+      return res.status(409).json({ message: "BelongTo already exists" });
+    }
+
+    const updated = await prisma.belongTo.update({
+      where: { id: belongIdNum },
+      data: { name },
+    });
+
+    return res.json({ message: "Updated Success!!", data: updated });
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    if (err.code === "P2025") {
+      return res.status(404).json({ message: "belongto not found" });
+    }
+    console.error("Error updating belongto:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

@@ -1,116 +1,134 @@
 require("dotenv").config();
 
 const express = require("express");
-const swaggerUi = require("swagger-ui-express");
-const swaggerSpec = require("./swagger");
-const app = express();
-const morgan = require("morgan");
-const bodyParser = require("body-parser");
-const { readdirSync } = require("fs");
 const fs = require("fs");
-const cors = require("cors");
 const path = require("path");
+const morgan = require("morgan");
+const cors = require("cors");
+const compression = require("compression");
+const prisma = require("./prisma/prisma");
 const { auth } = require("./middleware/auth");
 const { apiLimiter } = require("./middleware/rateLimiter");
-const compression = require("compression");
 
-// const authRoutes = require("./routers/auth");
-// const belongtoRoutes = require("./routers/belongto");
-// const departmentRoutes = require("./routers/department");
-// const divisionRoutes = require("./routers/division");
-// const docexlogRoutes = require("./routers/docexlog");
-// const docexternalRoutes = require("./routers/docexternal");
-// const docextrackingRoutes = require("./routers/docextracking");
-// const docstatusRoutes = require("./routers/docstatus");
-// const doctypeRoutes = require("./routers/doctype");
-// const officeRoutes = require("./routers/office");
-// const outsiderRoutes = require("./routers/outsider");
-// const permissionRoutes = require("./routers/permission");
-// const positionRoutes = require("./routers/position");
-// const positioncodeRoutes = require("./routers/positioncode");
-// const positiongroupRoutes = require("./routers/positiongroup");
-// const priorityRoutes = require("./routers/priority");
-// const rankRoutes = require("./routers/rank");
-// const roleRoutes = require("./routers/role");
-// const rolemenuRoutes = require("./routers/rolemenu");
-// const unitRoutes = require("./routers/unit");
-// const userRoutes = require("./routers/user");
+const app = express();
 
-// Enable trust proxy for accurate client IP detection behind reverse proxies
+// ซ่อน header X-Powered-By และเปิด trust proxy สำหรับ reverse proxy (Nginx/Load Balancer)
+app.disable("x-powered-by");
 app.set("trust proxy", 1);
 
-// middleware
+// ป้องกัน MIME sniffing
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  next();
+});
+
+// Middleware พื้นฐาน
 app.use(compression());
 app.use(morgan("dev"));
-app.use(bodyParser.json());
-app.use(cors());
+app.use(express.json({ limit: "10mb" }));
+app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
-// Static Middleware (ถ้าจำเป็น)
-// app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+const corsOptions = process.env.CORS_ORIGIN
+  ? {
+      origin: process.env.CORS_ORIGIN.split(",")
+        .map((o) => o.trim())
+        .filter(Boolean),
+      credentials: true,
+    }
+  : undefined;
+app.use(cors(corsOptions));
 
-// File route
-app.get("/upload/user/:filename", auth, (req, res) => {
-  const safeFilename = path.basename(req.params.filename);
-  const filePath = path.join(__dirname, "uploads/user", safeFilename);
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: "File not found" });
-  }
-});
+// Helper เสิร์ฟไฟล์อัปโหลดแบบ Non-blocking + ป้องกัน Path Traversal
+const serveUploadedFile = (subFolder) => {
+  const rootDir = path.join(__dirname, "uploads", subFolder);
+  return (req, res) => {
+    const safeFilename = path.basename(req.params.filename || "");
+    if (!safeFilename || safeFilename === "." || safeFilename === "..") {
+      return res.status(400).json({ error: "Invalid filename" });
+    }
 
-app.get("/upload/document/:filename", auth, (req, res) => {
-  const safeFilename = path.basename(req.params.filename);
-  const filePath = path.join(
-    __dirname,
-    "uploads/document",
-    safeFilename
-  );
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: "File not found" });
-  }
-});
+    return res.sendFile(
+      safeFilename,
+      { root: rootDir, dotfiles: "deny" },
+      (err) => {
+        if (err && !res.headersSent) {
+          const status = err.statusCode === 403 ? 403 : 404;
+          res.status(status).json({ error: "File not found" });
+        }
+      },
+    );
+  };
+};
 
-app.get("/upload/documentlog/:filename", auth, (req, res) => {
-  const safeFilename = path.basename(req.params.filename);
-  const filePath = path.join(
-    __dirname,
-    "uploads/documentlog",
-    safeFilename
-  );
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: "File not found" });
-  }
-});
+// File routes (มีทั้ง rate limit และ auth)
+app.get("/upload/user/:filename", apiLimiter, auth, serveUploadedFile("user"));
+app.get(
+  "/upload/document/:filename",
+  apiLimiter,
+  auth,
+  serveUploadedFile("document"),
+);
+app.get(
+  "/upload/documentlog/:filename",
+  apiLimiter,
+  auth,
+  serveUploadedFile("documentlog"),
+);
+app.get(
+  "/upload/docexport/:filename",
+  apiLimiter,
+  auth,
+  serveUploadedFile("docexport"),
+);
 
-app.get("/upload/docexport/:filename", auth, (req, res) => {
-  const safeFilename = path.basename(req.params.filename);
-  const filePath = path.join(
-    __dirname,
-    "uploads/docexport",
-    safeFilename
-  );
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: "File not found" });
-  }
-});
-
-// Other middleware and routes
-app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 // Rate limit general API requests
 app.use("/api", apiLimiter);
-// Step 3 Routing
-readdirSync("./routers").map((r) => app.use("/api", require("./routers/" + r)));
 
-// app.use("/api", roleRoutes);
-// app.use("/api", authRoutes);
+// โหลดเฉพาะไฟล์ .js จากโฟลเดอร์ routers (กันไฟล์ระบบเช่น .DS_Store ทำให้แครช)
+const routersDir = path.join(__dirname, "routers");
+fs.readdirSync(routersDir)
+  .filter((file) => file.endsWith(".js"))
+  .sort()
+  .forEach((file) => {
+    app.use("/api", require(path.join(routersDir, file)));
+  });
 
-// Step 2 Start Server
+// Global error handler (ดัก JSON syntax error และ error ที่หลุดมาให้ตอบเป็น JSON เสมอ)
+app.use((err, req, res, next) => {
+  if (err?.type === "entity.parse.failed" || err instanceof SyntaxError) {
+    return res.status(400).json({ message: "Invalid JSON payload" });
+  }
+  if (err?.type === "entity.too.large") {
+    return res.status(413).json({ message: "Payload too large" });
+  }
+  console.error("Unhandled server error:", err);
+  if (res.headersSent) {
+    return next(err);
+  }
+  return res.status(err?.status || 500).json({ message: "Server Error" });
+});
+
+// Start Server
 const port = process.env.PORT || 5000;
-app.listen(port, () => console.log(`Server is running on port ${port}`));
+const server = app.listen(port, () =>
+  console.log(`Server is running on port ${port}`),
+);
+
+// Graceful shutdown เมื่อปิดหรือ restart เซิร์ฟเวอร์
+let isShuttingDown = false;
+const shutdown = async (signal) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`Received ${signal}, shutting down gracefully...`);
+  server.close(async () => {
+    try {
+      await prisma.$disconnect();
+    } catch (err) {
+      console.error("Error disconnecting Prisma:", err);
+    }
+    process.exit(0);
+  });
+};
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

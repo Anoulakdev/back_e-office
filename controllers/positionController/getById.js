@@ -1,12 +1,18 @@
 const prisma = require("../../prisma/prisma");
+
 module.exports = async (req, res) => {
   try {
-    const { positionId } = req.params;
+    const positionIdNum = Number(req.params.positionId);
+    if (
+      !req.params.positionId ||
+      !Number.isInteger(positionIdNum) ||
+      positionIdNum <= 0
+    ) {
+      return res.status(400).json({ message: "Invalid positionId" });
+    }
 
     const position = await prisma.position.findUnique({
-      where: {
-        id: Number(positionId),
-      },
+      where: { id: positionIdNum },
       include: {
         positioncode: {
           include: {
@@ -20,10 +26,9 @@ module.exports = async (req, res) => {
       return res.status(404).json({ message: "position not found" });
     }
 
-    res.json(position);
+    return res.json(position);
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching position:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

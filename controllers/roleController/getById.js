@@ -1,22 +1,23 @@
 const prisma = require("../../prisma/prisma");
+
 module.exports = async (req, res) => {
   try {
-    const { roleId } = req.params;
+    const roleIdNum = Number(req.params.roleId);
+    if (!req.params.roleId || !Number.isInteger(roleIdNum) || roleIdNum <= 0) {
+      return res.status(400).json({ message: "Invalid roleId" });
+    }
 
     const role = await prisma.role.findUnique({
-      where: {
-        id: Number(roleId),
-      },
+      where: { id: roleIdNum },
     });
 
     if (!role) {
       return res.status(404).json({ message: "role not found" });
     }
 
-    res.json(role);
+    return res.json(role);
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching role:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

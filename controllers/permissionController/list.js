@@ -1,17 +1,31 @@
 const prisma = require("../../prisma/prisma");
+
 module.exports = async (req, res) => {
   try {
-    const { rolemenuId } = req.query;
+    const rawRolemenuId = req.query?.rolemenuId;
+    const where = {};
 
-    const filter = rolemenuId
-      ? { where: { rolemenuId: Number(rolemenuId) } }
-      : {};
+    if (
+      rawRolemenuId !== undefined &&
+      rawRolemenuId !== "" &&
+      rawRolemenuId !== "null" &&
+      rawRolemenuId !== "undefined"
+    ) {
+      const rolemenuIdNum = Number(rawRolemenuId);
+      if (!Number.isInteger(rolemenuIdNum) || rolemenuIdNum <= 0) {
+        return res.status(400).json({ message: "Invalid rolemenuId" });
+      }
+      where.rolemenuId = rolemenuIdNum;
+    }
 
-    const permissions = await prisma.permission.findMany(filter);
+    const permissions = await prisma.permission.findMany({
+      where,
+      orderBy: { id: "asc" },
+    });
 
-    res.json(permissions);
+    return res.json(permissions);
   } catch (err) {
-    console.error("Server error:", err);
-    res.status(500).json({ message: "Server Error", error: err.message });
+    console.error("Error listing permissions:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

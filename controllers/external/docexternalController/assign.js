@@ -1,8 +1,9 @@
 const fs = require("fs");
-const prisma = require("../../../prisma/prisma");
-const multer = require("multer");
 const path = require("path");
-const moment = require("moment-timezone");
+const multer = require("multer");
+const prisma = require("../../../prisma/prisma");
+
+const RANK_PRIORITY = [1, 2, 3, 4, 5, 6, 7];
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
@@ -14,276 +15,396 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({ storage: storage }).single("docex_file");
+const upload = multer({ storage }).single("docex_file");
+
+// ---------------- Helper Functions ----------------
+
+const cleanupFile = (file) => {
+  if (!file?.path) return;
+  try {
+    if (fs.existsSync(file.path)) {
+      fs.unlinkSync(file.path);
+    }
+  } catch (err) {
+    console.error("Failed to remove uploaded file:", err);
+  }
+};
+
+const toIntOrNull = (val) => {
+  if (
+    val === undefined ||
+    val === null ||
+    val === "" ||
+    val === "null" ||
+    val === "undefined"
+  ) {
+    return null;
+  }
+  const num = Number(val);
+  return Number.isInteger(num) ? num : null;
+};
+
+// รองรับทั้งค่าเดี่ยว (String จาก multipart/form-data) และ Array พร้อมตัดค่าซ้ำ
+const parseArray = (val) => {
+  if (val === undefined || val === null || val === "") return [];
+  const rawList = Array.isArray(val) ? val : [val];
+  const cleaned = rawList
+    .map((item) => String(item).trim())
+    .filter((item) => item.length > 0);
+  return [...new Set(cleaned)];
+};
+
+// แปลงรายการ departmentId พร้อมกำหนดค่า departmentactive (1 หรือ 2) และกัน ID ซ้ำ
+const buildOrgItems = (ids1, ids2, activeKey) => {
+  const seen = new Set();
+  const items = [];
+
+  const append = (rawIds, activeValue) => {
+    for (const raw of parseArray(rawIds)) {
+      const id = toIntOrNull(raw);
+      if (id !== null && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        items.push({ id, [activeKey]: activeValue });
+      }
+    }
+  };
+
+  append(ids1, 1);
+  append(ids2, 2);
+  return items;
+};
+
+// ดึงหัวหน้าฝ่ายแบบ Batch Query (1 query แทนลูป) พร้อมกรอง user status = "A"
+const resolveDepartmentHeads = async (items) => {
+  if (!items.length) return { heads: [], error: null };
+
+  const ids = items.map((item) => item.id);
+  const departments = await prisma.department.findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true,
+      department_name: true,
+      employees: {
+        where: {
+          user: { some: { roleId: 6, status: "A" } },
+        },
+        select: {
+          emp_code: true,
+          posId: true,
+          departmentId: true,
+          divisionId: true,
+          officeId: true,
+          unitId: true,
+          subunitId: true,
+          user: {
+            where: { roleId: 6, status: "A" },
+            select: {
+              username: true,
+              rankId: true,
+              roleId: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const deptMap = new Map(departments.map((d) => [d.id, d]));
+  const heads = [];
+
+  for (const item of items) {
+    const dept = deptMap.get(item.id);
+    const deptName = dept?.department_name || item.id;
+
+    if (!dept || !dept.employees.length) {
+      return {
+        heads: [],
+        error: {
+          status: 404,
+          message: `ບໍ່ພົບເຫັນພະນັກງານໃນຝ່າຍ ${deptName}`,
+        },
+      };
+    }
+
+    let matchedEmp = null;
+    let matchedUser = null;
+
+    for (const rankId of RANK_PRIORITY) {
+      matchedEmp = dept.employees.find((emp) => {
+        const u = emp.user.find(
+          (usr) => usr.rankId === rankId && usr.roleId === 6,
+        );
+        if (u) {
+          matchedUser = u;
+          return true;
+        }
+        return false;
+      });
+      if (matchedEmp) break;
+    }
+
+    if (!matchedEmp || !matchedUser) {
+      return {
+        heads: [],
+        error: {
+          status: 404,
+          message: `ບໍ່ພົບເຫັນພະນັກງານທີ່ກົງກັນໃນຝ່າຍ ${deptName} ທີ່ມີລະດັບແລະບົດບາດທີ່ລະບຸ`,
+        },
+      };
+    }
+
+    heads.push({
+      orgId: item.id,
+      activeValue: item.departmentactive,
+      employee: matchedEmp,
+      user: matchedUser,
+    });
+  }
+
+  return { heads, error: null };
+};
+
+// ---------------- Main Controller ----------------
 
 module.exports = async (req, res) => {
   upload(req, res, async function (err) {
     if (err instanceof multer.MulterError) {
       return res.status(500).json({
         message: "Multer error occurred during upload.",
-        error: err,
+        error: err.message,
       });
     } else if (err) {
       return res.status(500).json({
         message: "Unknown error occurred during upload.",
-        error: err,
+        error: err.message,
       });
     }
+
     try {
+      // [ขั้นตอน 1] ตรวจสอบและจัดเตรียมข้อมูลจาก req.body
       const {
         docexId,
         receiverCode,
-        departmentId1 = [],
-        departmentId2 = [],
+        departmentId1,
+        departmentId2,
         docstatusId,
         description,
       } = req.body;
 
-      if (!docexId) {
+      const docIdNum = toIntOrNull(docexId);
+      if (!docIdNum || docIdNum <= 0) {
+        cleanupFile(req.file);
         return res.status(400).json({ message: "docexId is required" });
       }
 
-      let logTransactions = [];
-      const docex = await prisma.docExternal.findUnique({
-        where: {
-          id: Number(docexId),
-        },
-      });
+      const docStatusNum = toIntOrNull(docstatusId);
+      const receiverCodes = parseArray(receiverCode);
+      const departmentItems = buildOrgItems(
+        departmentId1,
+        departmentId2,
+        "departmentactive",
+      );
 
-      if (receiverCode && !departmentId1.length && !departmentId2.length) {
-        if (!Array.isArray(receiverCode) || receiverCode.length === 0) {
-          return res
-            .status(400)
-            .json({ message: "receiverCode must be a non-empty array" });
-        }
-
-        const users = await prisma.user.findMany({
-          where: { username: { in: receiverCode } },
-          include: { employee: true },
-        });
-        const userMap = new Map(users.map((u) => [u.username, u]));
-
-        let isMd = false;
-        for (const receiverC of receiverCode) {
-          const user = userMap.get(receiverC);
-
-          if (!user) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານ: ${receiverC}`,
-            });
-          }
-
-          if (!docex) {
-            return res.status(404).json({
-              message: "Document not found with the provided docexId",
-            });
-          }
-
-          if (user.roleId === 4) {
-            isMd = true;
-          }
-
-          logTransactions.push(
-            prisma.docexLog.create({
-              data: {
-                docexId: Number(docexId),
-                assignerCode: req.user.username,
-                receiverCode: user.username,
-                rankId: user.rankId ? Number(user.rankId) : null,
-                roleId: user.roleId ? Number(user.roleId) : null,
-                positionId: Number(user.employee.posId) ?? null,
-                docstatusId: Number(docstatusId),
-                extype: Number(docex.extype) ?? null,
-                description,
-                departmentId: user.employee.departmentId
-                  ? Number(user.employee.departmentId)
-                  : null,
-                divisionId: user.employee.divisionId
-                  ? Number(user.employee.divisionId)
-                  : null,
-                officeId: user.employee.officeId
-                  ? Number(user.employee.officeId)
-                  : null,
-                unitId: user.employee.unitId
-                  ? Number(user.employee.unitId)
-                  : null,
-                subunitId: user.employee.subunitId
-                  ? Number(user.employee.subunitId)
-                  : null,
-                departmentactive: null,
-              },
-            }),
-            prisma.docexTracking.create({
-              data: {
-                docexId: Number(docexId),
-                assignerCode: req.user.username,
-                receiverCode: user.username,
-                docstatusId: Number(docstatusId),
-                extype: Number(docex.extype) ?? null,
-                description,
-              },
-            }),
-          );
-        }
-
-        if (isMd) {
-          logTransactions.push(
-            prisma.docExternal.update({
-              where: { id: Number(docexId) },
-              data: {
-                md: true,
-              },
-            }),
-          );
-        }
-      } else if (
-        (departmentId1.length || departmentId2.length) &&
-        !receiverCode
-      ) {
-        // 🔹 ถ้าไม่มี receiverCode ใช้ departmentId1 และ departmentId2 (ถ้ามี)
-        const allDepartments = [
-          ...(Array.isArray(departmentId1) && departmentId1.length
-            ? departmentId1.map((id) => ({
-                id: Number(id),
-                departmentactive: 1,
-              }))
-            : []),
-          ...(Array.isArray(departmentId2) && departmentId2.length
-            ? departmentId2.map((id) => ({
-                id: Number(id),
-                departmentactive: 2,
-              }))
-            : []),
-        ];
-
-        if (!allDepartments.length) {
-          return res
-            .status(400)
-            .json({ message: "ຕ້ອງມີຢ່າງນ້ອຍໜຶ່ງ departmentId" });
-        }
-
-        for (const { id: departmentId, departmentactive } of allDepartments) {
-          const department = await prisma.department.findUnique({
-            where: { id: departmentId },
-            include: {
-              employees: {
-                include: {
-                  user: {
-                    where: {
-                      roleId: 6,
-                    },
-                    select: {
-                      rankId: true,
-                      roleId: true,
-                    },
-                  },
-                },
-              },
-            },
-          });
-
-          const departmentWithUser = {
-            ...department,
-            employees: department?.employees?.length
-              ? department.employees.map((employee) => ({
-                  ...employee,
-                  user: employee.user[0] || null,
-                }))
-              : [],
-          };
-
-          if (!departmentWithUser || !departmentWithUser.employees.length) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານໃນຝ່າຍ ${departmentId}`,
-            });
-          }
-
-          let depUser = null;
-          const rankPriority = [1, 2, 3, 4, 5, 6, 7]; // ปรับลำดับความสำคัญตามต้องการ
-
-          for (const rankId of rankPriority) {
-            depUser = departmentWithUser.employees.find(
-              (u) => u.user?.rankId === rankId && u.user?.roleId === 6,
-            );
-            if (depUser) break;
-          }
-
-          if (!depUser) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານທີ່ກົງກັນໃນຝ່າຍ ${departmentId} ທີ່ມີລະດັບແລະບົດບາດที่ລະບຸ`,
-            });
-          }
-
-          if (!docex) {
-            return res.status(404).json({
-              message: "Document not found with the provided docexId",
-            });
-          }
-
-          logTransactions.push(
-            prisma.docexLog.create({
-              data: {
-                docexId: Number(docexId),
-                assignerCode: req.user.username,
-                receiverCode: depUser.emp_code,
-                rankId: depUser.user.rankId
-                  ? Number(depUser.user.rankId)
-                  : null,
-                roleId: depUser.user.roleId
-                  ? Number(depUser.user.roleId)
-                  : null,
-                positionId: depUser.posId ? Number(depUser.posId) : null,
-                docstatusId: Number(docstatusId) ?? null,
-                extype: Number(docex.extype) ?? null,
-                description,
-                departmentId,
-                departmentactive, // 🔸 กำหนดค่า departmentactive ตาม group
-                divisionId: depUser.divisionId
-                  ? Number(depUser.divisionId)
-                  : null,
-              },
-            }),
-            prisma.docexTracking.create({
-              data: {
-                docexId: Number(docexId),
-                assignerCode: req.user.username,
-                receiverCode: depUser.emp_code,
-                docstatusId: Number(docstatusId),
-                description,
-                extype: Number(docex.extype) ?? null,
-                departmentactive,
-              },
-            }),
-          );
-        }
-      } else {
+      if (!receiverCodes.length && !departmentItems.length) {
+        cleanupFile(req.file);
         return res.status(400).json({
           message: "ຂໍ້ມູນມີການຜິດພາດ",
           error: "Invalid payload: no matching assignment condition found",
         });
       }
 
-      // อัปเดตสถานะของ docexternal
-      const updateDocExternal = prisma.docExternal.update({
-        where: {
-          id: Number(docexId),
-        },
-        data: {
-          assignto: 1,
-        },
-      });
+      // [ขั้นตอน 2] ดึงข้อมูลเอกสาร, ผู้รับตรง และหัวหน้าฝ่ายพร้อมกันแบบขนาน
+      const [docex, fetchedUsers, deptResult] = await Promise.all([
+        prisma.docExternal.findUnique({
+          where: { id: docIdNum },
+          select: { id: true, extype: true },
+        }),
+        receiverCodes.length
+          ? prisma.user.findMany({
+              where: { username: { in: receiverCodes }, status: "A" },
+              select: {
+                username: true,
+                rankId: true,
+                roleId: true,
+                employee: {
+                  select: {
+                    emp_code: true,
+                    posId: true,
+                    departmentId: true,
+                    divisionId: true,
+                    officeId: true,
+                    unitId: true,
+                    subunitId: true,
+                  },
+                },
+              },
+            })
+          : Promise.resolve([]),
+        resolveDepartmentHeads(departmentItems),
+      ]);
 
-      const transactions = [updateDocExternal, ...logTransactions];
+      if (!docex) {
+        cleanupFile(req.file);
+        return res.status(404).json({
+          message: "Document not found with the provided docexId",
+        });
+      }
 
-      const results = await prisma.$transaction(transactions);
+      if (deptResult.error) {
+        cleanupFile(req.file);
+        return res
+          .status(deptResult.error.status)
+          .json({ message: deptResult.error.message });
+      }
 
-      res.status(201).json({
+      // [ขั้นตอน 3] รวบรวมรายชื่อผู้รับปลายทาง (targets) พร้อมตัดผู้รับซ้ำ
+      const targets = [];
+      const addedCodes = new Set();
+      const userMap = new Map(fetchedUsers.map((u) => [u.username, u]));
+
+      // 3.1 ผู้รับโดยตรงผ่าน receiverCode
+      for (const code of receiverCodes) {
+        const user = userMap.get(code);
+        if (!user) {
+          cleanupFile(req.file);
+          return res.status(404).json({
+            message: `ບໍ່ພົບເຫັນພະນັກງານ: ${code}`,
+          });
+        }
+
+        const normalizedUsername = String(user.username).trim();
+        if (addedCodes.has(normalizedUsername)) continue;
+
+        addedCodes.add(normalizedUsername);
+        if (user.employee?.emp_code) {
+          addedCodes.add(String(user.employee.emp_code).trim());
+        }
+
+        targets.push({
+          receiverCode: user.username,
+          rankId: toIntOrNull(user.rankId),
+          roleId: toIntOrNull(user.roleId),
+          positionId: toIntOrNull(user.employee?.posId),
+          departmentId: toIntOrNull(user.employee?.departmentId),
+          divisionId: toIntOrNull(user.employee?.divisionId),
+          officeId: toIntOrNull(user.employee?.officeId),
+          unitId: toIntOrNull(user.employee?.unitId),
+          subunitId: toIntOrNull(user.employee?.subunitId),
+          departmentactive: null,
+        });
+      }
+
+      // 3.2 หัวหน้าฝ่าย (departmentId1 / departmentId2)
+      for (const { orgId, activeValue, employee, user } of deptResult.heads) {
+        const targetCode = user.username || employee.emp_code;
+        const normalizedCode = String(targetCode).trim();
+        const normalizedEmpCode = String(employee.emp_code || "").trim();
+
+        if (
+          addedCodes.has(normalizedCode) ||
+          (normalizedEmpCode && addedCodes.has(normalizedEmpCode))
+        ) {
+          continue;
+        }
+
+        addedCodes.add(normalizedCode);
+        if (normalizedEmpCode) addedCodes.add(normalizedEmpCode);
+
+        targets.push({
+          receiverCode: targetCode,
+          rankId: toIntOrNull(user.rankId),
+          roleId: toIntOrNull(user.roleId),
+          positionId: toIntOrNull(employee.posId),
+          departmentId: orgId,
+          divisionId: toIntOrNull(employee.divisionId),
+          officeId: toIntOrNull(employee.officeId),
+          unitId: toIntOrNull(employee.unitId),
+          subunitId: toIntOrNull(employee.subunitId),
+          departmentactive: activeValue,
+        });
+      }
+
+      // [ขั้นตอน 4] ป้องกันการมอบหมายซ้ำใน docexTracking เมื่อสถานะเป็น 1 หรือ 2
+      if ([1, 2].includes(docStatusNum) && targets.length > 0) {
+        const existingTracking = await prisma.docexTracking.findFirst({
+          where: {
+            docexId: docIdNum,
+            docstatusId: { in: [1, 2] },
+            receiverCode: { in: targets.map((t) => t.receiverCode) },
+          },
+          select: { id: true, receiverCode: true },
+        });
+
+        if (existingTracking) {
+          cleanupFile(req.file);
+          return res.status(400).json({
+            message: "ເອກະສານໄດ້ມອບໝາຍໃຫ້ທ່ານນີ້ແລ້ວ",
+          });
+        }
+      }
+
+      // [ขั้นตอน 5] บันทึกอัปเดตเอกสาร + สร้าง log และ tracking ใน Transaction เดียว
+      const assignerCode = req.user.username;
+      const extypeVal = toIntOrNull(docex.extype);
+      const isMd = targets.some((t) => t.roleId === 4);
+
+      const logAndTrackingCreates = targets.flatMap((target) => [
+        prisma.docexLog.create({
+          data: {
+            docexId: docIdNum,
+            assignerCode,
+            receiverCode: target.receiverCode,
+            rankId: target.rankId,
+            roleId: target.roleId,
+            positionId: target.positionId,
+            docstatusId: docStatusNum,
+            extype: extypeVal,
+            description,
+            departmentId: target.departmentId,
+            divisionId: target.divisionId,
+            officeId: target.officeId,
+            unitId: target.unitId,
+            subunitId: target.subunitId,
+            departmentactive: target.departmentactive,
+          },
+        }),
+        prisma.docexTracking.create({
+          data: {
+            docexId: docIdNum,
+            assignerCode,
+            receiverCode: target.receiverCode,
+            docstatusId: docStatusNum,
+            extype: extypeVal,
+            description,
+            departmentactive: target.departmentactive,
+          },
+        }),
+      ]);
+
+      const results = await prisma.$transaction([
+        prisma.docExternal.update({
+          where: { id: docIdNum },
+          data: {
+            assignto: 1,
+            ...(isMd ? { md: true } : {}),
+          },
+        }),
+        ...logAndTrackingCreates,
+      ]);
+
+      // ไฟล์ไม่ได้ถูกเก็บใน assign จึงลบทิ้งหากมีการส่งไฟล์มาเพื่อไม่ให้ค้างบน Disk
+      cleanupFile(req.file);
+
+      return res.status(201).json({
         message: "ມອບໝາຍເອກະສານສຳເລັດ",
         data: results,
       });
     } catch (error) {
+      cleanupFile(req.file);
       console.error("Error assigning document:", error);
-      res.status(500).json({ message: "Server Error", error: error.message });
+      return res
+        .status(500)
+        .json({ message: "Server Error", error: error.message });
     }
   });
 };

@@ -1,8 +1,9 @@
 const fs = require("fs");
-const prisma = require("../../../prisma/prisma");
-const multer = require("multer");
 const path = require("path");
-const moment = require("moment-timezone");
+const multer = require("multer");
+const prisma = require("../../../prisma/prisma");
+
+const RANK_PRIORITY = [1, 2, 3, 4, 5, 6, 7];
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
@@ -14,7 +15,155 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({ storage: storage }).single("docdt_file");
+const upload = multer({ storage }).single("docdt_file");
+
+// ---------------- Helper Functions ----------------
+
+const cleanupFile = (file) => {
+  if (!file?.path) return;
+  try {
+    if (fs.existsSync(file.path)) {
+      fs.unlinkSync(file.path);
+    }
+  } catch (err) {
+    console.error("Failed to remove uploaded file:", err);
+  }
+};
+
+const toIntOrNull = (val) => {
+  if (val === undefined || val === null || val === "") return null;
+  const num = Number(val);
+  return Number.isNaN(num) ? null : num;
+};
+
+// รองรับทั้งค่าเดี่ยว (String จาก multipart/form-data) และ Array พร้อมตัดค่าซ้ำ
+const parseArray = (val) => {
+  if (val === undefined || val === null || val === "") return [];
+  const rawList = Array.isArray(val) ? val : [val];
+  const cleaned = rawList
+    .map((item) => String(item).trim())
+    .filter((item) => item.length > 0);
+  return [...new Set(cleaned)];
+};
+
+// แปลงรายการ ID พร้อมกำหนดค่า active (1 หรือ 2) และกัน ID ซ้ำ
+const buildOrgItems = (ids1, ids2, activeKey) => {
+  const seen = new Set();
+  const items = [];
+
+  const append = (rawIds, activeValue) => {
+    for (const raw of parseArray(rawIds)) {
+      const id = toIntOrNull(raw);
+      if (id !== null && !seen.has(id)) {
+        seen.add(id);
+        items.push({ id, [activeKey]: activeValue });
+      }
+    }
+  };
+
+  append(ids1, 1);
+  append(ids2, 2);
+  return items;
+};
+
+// ดึงหัวหน้าหน่วยงานแบบ Batch Query (1 query ต่อระดับองค์กร) พร้อมกรอง user status = "A"
+const resolveOrgHeads = async ({
+  model,
+  nameField,
+  label,
+  roleId,
+  items,
+  activeKey,
+}) => {
+  if (!items.length) return { heads: [], error: null };
+
+  const ids = items.map((item) => item.id);
+  const orgs = await prisma[model].findMany({
+    where: { id: { in: ids } },
+    select: {
+      id: true,
+      [nameField]: true,
+      employees: {
+        where: {
+          user: { some: { roleId, status: "A" } },
+        },
+        select: {
+          emp_code: true,
+          posId: true,
+          departmentId: true,
+          divisionId: true,
+          officeId: true,
+          unitId: true,
+          subunitId: true,
+          user: {
+            where: { roleId, status: "A" },
+            select: {
+              username: true,
+              rankId: true,
+              roleId: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const orgMap = new Map(orgs.map((o) => [o.id, o]));
+  const heads = [];
+
+  for (const item of items) {
+    const org = orgMap.get(item.id);
+    const orgName = org?.[nameField] || item.id;
+
+    if (!org || !org.employees.length) {
+      return {
+        heads: [],
+        error: {
+          status: 404,
+          message: `ບໍ່ພົບເຫັນພະນັກງານໃນ${label} ${orgName}`,
+        },
+      };
+    }
+
+    let matchedEmp = null;
+    let matchedUser = null;
+
+    for (const rankId of RANK_PRIORITY) {
+      matchedEmp = org.employees.find((emp) => {
+        const u = emp.user.find(
+          (usr) => usr.rankId === rankId && usr.roleId === roleId,
+        );
+        if (u) {
+          matchedUser = u;
+          return true;
+        }
+        return false;
+      });
+      if (matchedEmp) break;
+    }
+
+    if (!matchedEmp || !matchedUser) {
+      return {
+        heads: [],
+        error: {
+          status: 404,
+          message: `ບໍ່ພົບເຫັນພະນັກງານທີ່ກົງກັນໃນ${label} ${orgName} ທີ່ມີລະດັບແລະບົດບາດທີ່ລະບຸ`,
+        },
+      };
+    }
+
+    heads.push({
+      orgId: item.id,
+      activeValue: item[activeKey],
+      employee: matchedEmp,
+      user: matchedUser,
+    });
+  }
+
+  return { heads, error: null };
+};
+
+// ---------------- Main Controller ----------------
 
 module.exports = async (req, res) => {
   upload(req, res, async function (err) {
@@ -29,714 +178,272 @@ module.exports = async (req, res) => {
         error: err,
       });
     }
+
     try {
+      // [ขั้นตอน 1] ตรวจสอบและจัดเตรียมข้อมูลจาก req.body
       const {
         docdtId,
         receiverCode,
-        departmentId1 = [],
-        departmentId2 = [],
-        divisionId1 = [],
-        divisionId2 = [],
+        departmentId1,
+        departmentId2,
+        divisionId1,
+        divisionId2,
         docstatusId,
         description,
       } = req.body;
 
-      if (!docdtId) {
+      const docIdNum = toIntOrNull(docdtId);
+      if (!docIdNum) {
+        cleanupFile(req.file);
         return res.status(400).json({ message: "ຕ້ອງປ້ອນ docdtId" });
       }
 
-      let logTransactions = [];
-      const docdt = await prisma.docDirector.findUnique({
-        where: {
-          id: Number(docdtId),
-        },
-      });
+      const docStatusNum = toIntOrNull(docstatusId);
+      const receiverCodes = parseArray(receiverCode);
+      const departmentItems = buildOrgItems(
+        departmentId1,
+        departmentId2,
+        "departmentactive",
+      );
+      const divisionItems = buildOrgItems(
+        divisionId1,
+        divisionId2,
+        "divisionactive",
+      );
 
       if (
-        receiverCode &&
-        !departmentId1.length &&
-        !departmentId2.length &&
-        !divisionId1.length &&
-        !divisionId2.length
+        !receiverCodes.length &&
+        !departmentItems.length &&
+        !divisionItems.length
       ) {
-        if (!Array.isArray(receiverCode) || receiverCode.length === 0) {
-          return res
-            .status(400)
-            .json({ message: "receiverCode must be a non-empty array" });
-        }
-
-        const users = await prisma.user.findMany({
-          where: { username: { in: receiverCode } },
-          include: { employee: true },
-        });
-        const userMap = new Map(users.map((u) => [u.username, u]));
-
-        for (const receiverC of receiverCode) {
-          const user = userMap.get(receiverC);
-
-          if (!user) {
-            return res.status(404).json({ message: "ບໍ່ເຫັນຜູ້ໃຊ້" });
-          }
-
-          logTransactions.push(
-            prisma.docdtLog.create({
-              data: {
-                docdtId: Number(docdtId),
-                assignerCode: req.user.username,
-                receiverCode: user.username,
-                rankId: user.rankId ? Number(user.rankId) : null,
-                roleId: user.roleId ? Number(user.roleId) : null,
-                positionId: user.employee.posId
-                  ? Number(user.employee.posId)
-                  : null,
-                docstatusId: Number(docstatusId),
-                description,
-                departmentId: user.employee.departmentId
-                  ? Number(user.employee.departmentId)
-                  : null,
-                divisionId: user.employee.divisionId
-                  ? Number(user.employee.divisionId)
-                  : null,
-                officeId: user.employee.officeId
-                  ? Number(user.employee.officeId)
-                  : null,
-                unitId: user.employee.unitId
-                  ? Number(user.employee.unitId)
-                  : null,
-                subunitId: user.employee.subunitId
-                  ? Number(user.employee.subunitId)
-                  : null,
-              },
-            }),
-            prisma.docdtTracking.create({
-              data: {
-                docdtId: Number(docdtId),
-                assignerCode: req.user.username,
-                receiverCode: user.username,
-                docstatusId: Number(docstatusId),
-                description,
-              },
-            }),
-          );
-        }
-      } else if (
-        (departmentId1.length || departmentId2.length) &&
-        !receiverCode &&
-        !divisionId1.length &&
-        !divisionId2.length
-      ) {
-        // 🔹 ถ้าไม่มี receiverCode ใช้ departmentId1 และ departmentId2 (ถ้ามี)
-        const allDepartments = [
-          ...(Array.isArray(departmentId1) && departmentId1.length
-            ? departmentId1.map((id) => ({
-                id: Number(id),
-                departmentactive: 1,
-              }))
-            : []),
-          ...(Array.isArray(departmentId2) && departmentId2.length
-            ? departmentId2.map((id) => ({
-                id: Number(id),
-                departmentactive: 2,
-              }))
-            : []),
-        ];
-
-        if (!allDepartments.length) {
-          return res
-            .status(400)
-            .json({ message: "ຕ້ອງມີຢ່າງນ້ອຍໜຶ່ງ departmentId" });
-        }
-
-        for (const { id: departmentId, departmentactive } of allDepartments) {
-          const department = await prisma.department.findUnique({
-            where: { id: departmentId },
-            include: {
-              employees: {
-                include: {
-                  user: {
-                    where: {
-                      roleId: 6,
-                    },
-                    select: {
-                      rankId: true,
-                      roleId: true,
-                    },
-                  },
-                },
-              },
-            },
-          });
-
-          const departmentWithUser = {
-            ...department,
-            employees: department?.employees?.length
-              ? department.employees.map((employee) => ({
-                  ...employee,
-                  user: employee.user[0] || null,
-                }))
-              : [],
-          };
-
-          if (!departmentWithUser || !departmentWithUser.employees.length) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານໃນຝ່າຍ ${departmentId}`,
-            });
-          }
-
-          let depUser = null;
-          const rankPriority = [1, 2, 3, 4, 5, 6, 7]; // ปรับลำดับความสำคัญตามต้องการ
-
-          for (const rankId of rankPriority) {
-            depUser = departmentWithUser.employees.find(
-              (u) => u.user?.rankId === rankId && u.user?.roleId === 6,
-            );
-            if (depUser) break;
-          }
-
-          if (!depUser) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານທີ່ກົງກັນໃນຝ່າຍ ${departmentId} ທີ່ມີລະດັບແລະບົດບາດที่ລະບຸ`,
-            });
-          }
-
-          logTransactions.push(
-            prisma.docdtLog.create({
-              data: {
-                docdtId: Number(docdtId),
-                assignerCode: req.user.username,
-                receiverCode: depUser.emp_code,
-                rankId: depUser.user.rankId
-                  ? Number(depUser.user.rankId)
-                  : null,
-                roleId: depUser.user.roleId
-                  ? Number(depUser.user.roleId)
-                  : null,
-                positionId: depUser.posId ? Number(depUser.posId) : null,
-                docstatusId: Number(docstatusId) ?? null,
-                description,
-                departmentId,
-                divisionId: depUser.divisionId
-                  ? Number(depUser.divisionId)
-                  : null,
-                departmentactive,
-              },
-            }),
-            prisma.docdtTracking.create({
-              data: {
-                docdtId: Number(docdtId),
-                assignerCode: req.user.username,
-                receiverCode: depUser.emp_code,
-                docstatusId: Number(docstatusId),
-                description,
-                departmentactive,
-              },
-            }),
-          );
-        }
-      } else if (
-        (divisionId1.length || divisionId2.length) &&
-        !receiverCode &&
-        !departmentId1.length &&
-        !departmentId2.length
-      ) {
-        const allDivisions = [
-          ...(Array.isArray(divisionId1) && divisionId1.length
-            ? divisionId1.map((id) => ({
-                id: Number(id),
-                divisionactive: 1,
-              }))
-            : []),
-          ...(Array.isArray(divisionId2) && divisionId2.length
-            ? divisionId2.map((id) => ({
-                id: Number(id),
-                divisionactive: 2,
-              }))
-            : []),
-        ];
-
-        if (!allDivisions.length) {
-          return res
-            .status(400)
-            .json({ message: "ຕ້ອງມີຢ່າງນ້ອຍໜຶ່ງ divisionId" });
-        }
-
-        for (const { id: divisionId, divisionactive } of allDivisions) {
-          const division = await prisma.division.findUnique({
-            where: { id: divisionId },
-            include: {
-              employees: {
-                include: {
-                  user: {
-                    where: {
-                      roleId: 7,
-                    },
-                    select: {
-                      rankId: true,
-                      roleId: true,
-                    },
-                  },
-                },
-              },
-            },
-          });
-
-          const divisionWithUser = {
-            ...division,
-            employees: division?.employees?.length
-              ? division.employees.map((employee) => ({
-                  ...employee,
-                  user: employee.user[0] || null,
-                }))
-              : [],
-          };
-
-          if (!divisionWithUser || !divisionWithUser.employees.length) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານໃນພະແນກ ${divisionId}`,
-            });
-          }
-
-          let depUser = null;
-          const rankPriority = [1, 2, 3, 4, 5, 6, 7]; // ปรับลำดับความสำคัญตามต้องการ
-
-          for (const rankId of rankPriority) {
-            depUser = divisionWithUser.employees.find(
-              (u) => u.user?.rankId === rankId && u.user?.roleId === 7,
-            );
-            if (depUser) break;
-          }
-
-          if (!depUser) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານທີ່ກົງກັນໃນພະແນກ ${divisionId} ທີ່ມີລະດັບແລະບົດບາດที่ລະບຸ`,
-            });
-          }
-
-          logTransactions.push(
-            prisma.docdtLog.create({
-              data: {
-                docdtId: Number(docdtId),
-                assignerCode: req.user.username,
-                receiverCode: depUser.emp_code,
-                rankId: depUser.user.rankId
-                  ? Number(depUser.user.rankId)
-                  : null,
-                roleId: depUser.user.roleId
-                  ? Number(depUser.user.roleId)
-                  : null,
-                positionId: depUser.posId ? Number(depUser.posId) : null,
-                docstatusId: Number(docstatusId) ?? null,
-                description,
-                departmentId: depUser.departmentId
-                  ? Number(depUser.departmentId)
-                  : null,
-                divisionId,
-                divisionactive,
-              },
-            }),
-            prisma.docdtTracking.create({
-              data: {
-                docdtId: Number(docdtId),
-                assignerCode: req.user.username,
-                receiverCode: depUser.emp_code,
-                docstatusId: Number(docstatusId),
-                description,
-                divisionactive,
-              },
-            }),
-          );
-        }
-      } else if (
-        receiverCode &&
-        (departmentId1.length || departmentId2.length)
-      ) {
-        const receiverCodes = Array.isArray(receiverCode)
-          ? receiverCode
-          : [receiverCode];
-
-        const fetchedUsers = await prisma.user.findMany({
-          where: { username: { in: receiverCodes } },
-          include: { employee: true },
-        });
-        const userMap = new Map(fetchedUsers.map((u) => [u.username, u]));
-        const users = [];
-
-        for (const receiverC of receiverCodes) {
-          const user = userMap.get(receiverC);
-
-          if (!user) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານ: ${receiverC}`,
-            });
-          }
-
-          users.push(user);
-        }
-
-        const createLogs = (
-          receiverCode,
-          rankId,
-          roleId,
-          positionId,
-          departmentId,
-          divisionId,
-          docstatusId,
-          departmentactive = null,
-        ) => [
-          prisma.docdtLog.create({
-            data: {
-              docdtId: Number(docdtId),
-              assignerCode: req.user.username,
-              receiverCode,
-              rankId,
-              roleId,
-              positionId,
-              docstatusId,
-              description,
-              departmentId,
-              divisionId,
-              departmentactive,
-            },
-          }),
-          prisma.docdtTracking.create({
-            data: {
-              docdtId: Number(docdtId),
-              assignerCode: req.user.username,
-              receiverCode,
-              docstatusId,
-              description,
-              departmentactive,
-            },
-          }),
-        ];
-
-        // ✅ create logs for receiverCode
-        for (const user of users) {
-          logTransactions.push(
-            ...createLogs(
-              user.username,
-              user.rankId ?? null,
-              user.roleId ?? null,
-              user.employee?.posId ?? null,
-              user.employee?.departmentId ?? null,
-              user.employee?.divisionId ?? null,
-              Number(docstatusId),
-              null,
-            ),
-          );
-        }
-
-        const allDepartments = [
-          ...(Array.isArray(departmentId1) && departmentId1.length
-            ? departmentId1.map((id) => ({
-                id: Number(id),
-                departmentactive: 1,
-              }))
-            : []),
-          ...(Array.isArray(departmentId2) && departmentId2.length
-            ? departmentId2.map((id) => ({
-                id: Number(id),
-                departmentactive: 2,
-              }))
-            : []),
-        ];
-
-        if (!allDepartments.length) {
-          return res
-            .status(400)
-            .json({ message: "ຕ້ອງມີຢ່າງນ້ອຍໜຶ່ງ departmentId." });
-        }
-
-        for (const { id: departmentId, departmentactive } of allDepartments) {
-          const department = await prisma.department.findUnique({
-            where: { id: departmentId },
-            include: {
-              employees: {
-                include: {
-                  user: {
-                    where: {
-                      roleId: 6,
-                    },
-                    select: {
-                      rankId: true,
-                      roleId: true,
-                    },
-                  },
-                },
-              },
-            },
-          });
-
-          const departmentWithUser = {
-            ...department,
-            employees: department?.employees?.length
-              ? department.employees.map((employee) => ({
-                  ...employee,
-                  user: employee.user[0] || null,
-                }))
-              : [],
-          };
-
-          if (!departmentWithUser || !departmentWithUser.employees.length) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານໃນຝ່າຍ ${departmentId}`,
-            });
-          }
-
-          let depUser = null;
-          const rankPriority = [1, 2, 3, 4, 5, 6, 7]; // ปรับลำดับความสำคัญตามต้องการ
-
-          for (const rankId of rankPriority) {
-            depUser = departmentWithUser.employees.find(
-              (u) => u.user?.rankId === rankId && u.user?.roleId === 6,
-            );
-            if (depUser) break;
-          }
-
-          if (!depUser) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານທີ່ກົງກັນໃນຝ່າຍ ${departmentId} ທີ່ມີລະດັບແລະບົດບາດที่ລະບຸ`,
-            });
-          }
-
-          // ຖ້າ depUser.emp_code ກົງກັບ receiverCode ໃຫ້ບັນທຶກສະເພາະໃນ receiverCode (ບໍ່ຕ້ອງບັນທຶກໃນ department)
-          const isReceiverAlreadyAdded =
-            users.some(
-              (u) =>
-                String(u.username).trim() === String(depUser.emp_code).trim() ||
-                (u.employee?.emp_code &&
-                  String(u.employee.emp_code).trim() ===
-                    String(depUser.emp_code).trim()),
-            ) ||
-            receiverCodes.some(
-              (c) => String(c).trim() === String(depUser.emp_code).trim(),
-            );
-
-          if (isReceiverAlreadyAdded) {
-            continue;
-          }
-
-          logTransactions.push(
-            ...createLogs(
-              depUser.emp_code,
-              depUser.user?.rankId ?? null,
-              depUser.user?.roleId ?? null,
-              depUser.posId ?? null,
-              depUser.departmentId ?? null,
-              depUser.divisionId ?? null,
-              Number(docstatusId),
-              departmentactive,
-            ),
-          );
-        }
-      } else if (receiverCode && (divisionId1.length || divisionId2.length)) {
-        const receiverCodes = Array.isArray(receiverCode)
-          ? receiverCode
-          : [receiverCode];
-
-        const fetchedUsers = await prisma.user.findMany({
-          where: { username: { in: receiverCodes } },
-          include: { employee: true },
-        });
-        const userMap = new Map(fetchedUsers.map((u) => [u.username, u]));
-        const users = [];
-
-        for (const receiverC of receiverCodes) {
-          const user = userMap.get(receiverC);
-
-          if (!user) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານ: ${receiverC}`,
-            });
-          }
-
-          users.push(user);
-        }
-
-        const createLogs = (
-          receiverCode,
-          rankId,
-          roleId,
-          positionId,
-          departmentId,
-          divisionId,
-          docstatusId,
-          divisionactive = null,
-        ) => [
-          prisma.docdtLog.create({
-            data: {
-              docdtId: Number(docdtId),
-              assignerCode: req.user.username,
-              receiverCode,
-              rankId,
-              roleId,
-              positionId,
-              docstatusId,
-              description,
-              departmentId,
-              divisionId,
-              divisionactive,
-            },
-          }),
-          prisma.docdtTracking.create({
-            data: {
-              docdtId: Number(docdtId),
-              assignerCode: req.user.username,
-              receiverCode,
-              docstatusId,
-              description,
-              divisionactive,
-            },
-          }),
-        ];
-
-        // ✅ create logs for receiverCode
-        for (const user of users) {
-          logTransactions.push(
-            ...createLogs(
-              user.username,
-              user.rankId ?? null,
-              user.roleId ?? null,
-              user.employee?.posId ?? null,
-              user.employee?.departmentId ?? null,
-              user.employee?.divisionId ?? null,
-              Number(docstatusId),
-              null,
-            ),
-          );
-        }
-
-        const allDivisions = [
-          ...(Array.isArray(divisionId1) && divisionId1.length
-            ? divisionId1.map((id) => ({
-                id: Number(id),
-                divisionactive: 1,
-              }))
-            : []),
-          ...(Array.isArray(divisionId2) && divisionId2.length
-            ? divisionId2.map((id) => ({
-                id: Number(id),
-                divisionactive: 2,
-              }))
-            : []),
-        ];
-
-        if (!allDivisions.length) {
-          return res
-            .status(400)
-            .json({ message: "ຕ້ອງມີຢ່າງນ້ອຍໜຶ່ງ divisionId" });
-        }
-
-        for (const { id: divisionId, divisionactive } of allDivisions) {
-          const division = await prisma.division.findUnique({
-            where: { id: divisionId },
-            include: {
-              employees: {
-                include: {
-                  user: {
-                    where: {
-                      roleId: 7,
-                    },
-                    select: {
-                      rankId: true,
-                      roleId: true,
-                    },
-                  },
-                },
-              },
-            },
-          });
-
-          const divisionWithUser = {
-            ...division,
-            employees: division?.employees?.length
-              ? division.employees.map((employee) => ({
-                  ...employee,
-                  user: employee.user[0] || null,
-                }))
-              : [],
-          };
-
-          if (!divisionWithUser || !divisionWithUser.employees.length) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານໃນພະແນກ ${divisionId}`,
-            });
-          }
-
-          let depUser = null;
-          const rankPriority = [1, 2, 3, 4, 5, 6, 7]; // ปรับลำดับความสำคัญตามต้องการ
-
-          for (const rankId of rankPriority) {
-            depUser = divisionWithUser.employees.find(
-              (u) => u.user?.rankId === rankId && u.user?.roleId === 7,
-            );
-            if (depUser) break;
-          }
-
-          if (!depUser) {
-            return res.status(404).json({
-              message: `ບໍ່ພົບເຫັນພະນັກງານທີ່ກົງກັນໃນພະແນກ ${divisionId} ທີ່ມີລະດັບແລະບົດບາດที่ລະບຸ`,
-            });
-          }
-
-          // ຖ້າ depUser.emp_code ກົງກັບ receiverCode ໃຫ້ບັນທຶກສະເພາະໃນ receiverCode (ບໍ່ຕ້ອງບັນທຶກໃນ division)
-          const isReceiverAlreadyAdded =
-            users.some(
-              (u) =>
-                String(u.username).trim() === String(depUser.emp_code).trim() ||
-                (u.employee?.emp_code &&
-                  String(u.employee.emp_code).trim() ===
-                    String(depUser.emp_code).trim()),
-            ) ||
-            receiverCodes.some(
-              (c) => String(c).trim() === String(depUser.emp_code).trim(),
-            );
-
-          if (isReceiverAlreadyAdded) {
-            continue;
-          }
-
-          logTransactions.push(
-            ...createLogs(
-              depUser.emp_code,
-              depUser.user?.rankId ?? null,
-              depUser.user?.roleId ?? null,
-              depUser.posId ?? null,
-              depUser.departmentId ?? null,
-              depUser.divisionId ?? null,
-              Number(docstatusId),
-              divisionactive,
-            ),
-          );
-        }
-      } else {
+        cleanupFile(req.file);
         return res.status(400).json({
           message: "ຂໍ້ມູນມີການຜິດພາດ",
           error: "Invalid payload: no matching assignment condition found",
         });
       }
 
-      // อัปเดตสถานะของ docDirector
-      const updateDocDirectordocDirector = prisma.docDirector.update({
-        where: {
-          id: Number(docdtId),
-        },
-        data: {
-          assignto: 1,
-        },
-      });
+      // [ขั้นตอน 2] ดึงข้อมูลเอกสาร, ผู้รับตรง, หัวหน้าฝ่าย และหัวหน้าแผนกพร้อมกันแบบขนาน
+      const [docdt, fetchedUsers, deptResult, divResult] = await Promise.all([
+        prisma.docDirector.findUnique({
+          where: { id: docIdNum },
+          select: { id: true },
+        }),
+        receiverCodes.length
+          ? prisma.user.findMany({
+              where: { username: { in: receiverCodes } },
+              include: { employee: true },
+            })
+          : Promise.resolve([]),
+        resolveOrgHeads({
+          model: "department",
+          nameField: "department_name",
+          label: "ຝ່າຍ",
+          roleId: 6,
+          items: departmentItems,
+          activeKey: "departmentactive",
+        }),
+        resolveOrgHeads({
+          model: "division",
+          nameField: "division_name",
+          label: "ພະແນກ",
+          roleId: 7,
+          items: divisionItems,
+          activeKey: "divisionactive",
+        }),
+      ]);
 
-      const transactions = [updateDocDirectordocDirector, ...logTransactions];
+      if (!docdt) {
+        cleanupFile(req.file);
+        return res.status(404).json({ message: "Document not found" });
+      }
 
-      const results = await prisma.$transaction(transactions);
+      if (deptResult.error) {
+        cleanupFile(req.file);
+        return res
+          .status(deptResult.error.status)
+          .json({ message: deptResult.error.message });
+      }
 
-      res.status(201).json({
+      if (divResult.error) {
+        cleanupFile(req.file);
+        return res
+          .status(divResult.error.status)
+          .json({ message: divResult.error.message });
+      }
+
+      // [ขั้นตอน 3] รวบรวมรายชื่อผู้รับปลายทาง (targets) พร้อมตัดผู้รับซ้ำระหว่าง receiverCode กับหัวหน้าหน่วยงาน
+      const targets = [];
+      const addedCodes = new Set();
+      const userMap = new Map(fetchedUsers.map((u) => [u.username, u]));
+
+      // 3.1 ผู้รับที่ระบุโดยตรงผ่าน receiverCode
+      for (const code of receiverCodes) {
+        const user = userMap.get(code);
+        if (!user) {
+          cleanupFile(req.file);
+          return res.status(404).json({
+            message: `ບໍ່ພົບເຫັນພະນັກງານ: ${code}`,
+          });
+        }
+
+        const normalizedUsername = String(user.username).trim();
+        if (addedCodes.has(normalizedUsername)) continue;
+
+        addedCodes.add(normalizedUsername);
+        if (user.employee?.emp_code) {
+          addedCodes.add(String(user.employee.emp_code).trim());
+        }
+
+        targets.push({
+          receiverCode: user.username,
+          rankId: toIntOrNull(user.rankId),
+          roleId: toIntOrNull(user.roleId),
+          positionId: toIntOrNull(user.employee?.posId),
+          departmentId: toIntOrNull(user.employee?.departmentId),
+          divisionId: toIntOrNull(user.employee?.divisionId),
+          officeId: toIntOrNull(user.employee?.officeId),
+          unitId: toIntOrNull(user.employee?.unitId),
+          subunitId: toIntOrNull(user.employee?.subunitId),
+          departmentactive: null,
+          divisionactive: null,
+        });
+      }
+
+      // 3.2 หัวหน้าฝ่าย (departmentId1 / departmentId2)
+      for (const { orgId, activeValue, employee, user } of deptResult.heads) {
+        const targetCode = user.username || employee.emp_code;
+        const normalizedCode = String(targetCode).trim();
+        const normalizedEmpCode = String(employee.emp_code || "").trim();
+
+        if (
+          addedCodes.has(normalizedCode) ||
+          (normalizedEmpCode && addedCodes.has(normalizedEmpCode))
+        ) {
+          continue;
+        }
+
+        addedCodes.add(normalizedCode);
+        if (normalizedEmpCode) addedCodes.add(normalizedEmpCode);
+
+        targets.push({
+          receiverCode: targetCode,
+          rankId: toIntOrNull(user.rankId),
+          roleId: toIntOrNull(user.roleId),
+          positionId: toIntOrNull(employee.posId),
+          departmentId: orgId,
+          divisionId: toIntOrNull(employee.divisionId),
+          officeId: toIntOrNull(employee.officeId),
+          unitId: toIntOrNull(employee.unitId),
+          subunitId: toIntOrNull(employee.subunitId),
+          departmentactive: activeValue,
+          divisionactive: null,
+        });
+      }
+
+      // 3.3 หัวหน้าแผนก (divisionId1 / divisionId2)
+      for (const { orgId, activeValue, employee, user } of divResult.heads) {
+        const targetCode = user.username || employee.emp_code;
+        const normalizedCode = String(targetCode).trim();
+        const normalizedEmpCode = String(employee.emp_code || "").trim();
+
+        if (
+          addedCodes.has(normalizedCode) ||
+          (normalizedEmpCode && addedCodes.has(normalizedEmpCode))
+        ) {
+          continue;
+        }
+
+        addedCodes.add(normalizedCode);
+        if (normalizedEmpCode) addedCodes.add(normalizedEmpCode);
+
+        targets.push({
+          receiverCode: targetCode,
+          rankId: toIntOrNull(user.rankId),
+          roleId: toIntOrNull(user.roleId),
+          positionId: toIntOrNull(employee.posId),
+          departmentId: toIntOrNull(employee.departmentId),
+          divisionId: orgId,
+          officeId: toIntOrNull(employee.officeId),
+          unitId: toIntOrNull(employee.unitId),
+          subunitId: toIntOrNull(employee.subunitId),
+          departmentactive: null,
+          divisionactive: activeValue,
+        });
+      }
+
+      // [ขั้นตอน 4] ป้องกันการมอบหมายซ้ำใน docdtTracking เมื่อสถานะเป็น 1 หรือ 2
+      if ([1, 2].includes(docStatusNum) && targets.length > 0) {
+        const existingTracking = await prisma.docdtTracking.findFirst({
+          where: {
+            docdtId: docIdNum,
+            docstatusId: { in: [1, 2] },
+            receiverCode: { in: targets.map((t) => t.receiverCode) },
+          },
+          select: { id: true, receiverCode: true },
+        });
+
+        if (existingTracking) {
+          cleanupFile(req.file);
+          return res.status(400).json({
+            message: "ເອກະສານໄດ້ມອບໝາຍໃຫ້ທ່ານນີ້ແລ້ວ",
+          });
+        }
+      }
+
+      // [ขั้นตอน 5] บันทึกอัปเดตสถานะเอกสาร + สร้าง log และ tracking ใน Transaction เดียว
+      const assignerCode = req.user.username;
+      const logAndTrackingCreates = targets.flatMap((target) => [
+        prisma.docdtLog.create({
+          data: {
+            docdtId: docIdNum,
+            assignerCode,
+            receiverCode: target.receiverCode,
+            rankId: target.rankId,
+            roleId: target.roleId,
+            positionId: target.positionId,
+            docstatusId: docStatusNum,
+            description,
+            departmentId: target.departmentId,
+            divisionId: target.divisionId,
+            officeId: target.officeId,
+            unitId: target.unitId,
+            subunitId: target.subunitId,
+            departmentactive: target.departmentactive,
+            divisionactive: target.divisionactive,
+          },
+        }),
+        prisma.docdtTracking.create({
+          data: {
+            docdtId: docIdNum,
+            assignerCode,
+            receiverCode: target.receiverCode,
+            docstatusId: docStatusNum,
+            description,
+            departmentactive: target.departmentactive,
+            divisionactive: target.divisionactive,
+          },
+        }),
+      ]);
+
+      const results = await prisma.$transaction([
+        prisma.docDirector.update({
+          where: { id: docIdNum },
+          data: { assignto: 1 },
+        }),
+        ...logAndTrackingCreates,
+      ]);
+
+      return res.status(201).json({
         message: "ມອບໝາຍເອກະສານສຳເລັດ",
         data: results,
       });
     } catch (error) {
+      cleanupFile(req.file);
       console.error("Error assigning document:", error);
-      res.status(500).json({ message: "Server Error", error: error.message });
+      return res
+        .status(500)
+        .json({ message: "Server Error", error: error.message });
     }
   });
 };

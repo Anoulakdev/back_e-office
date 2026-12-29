@@ -2,55 +2,47 @@ const prisma = require("../../../prisma/prisma");
 
 module.exports = async (req, res) => {
   try {
-    const { docdirectorId } = req.params;
-    const { closureStatusId } = req.body;
-
-    if (!docdirectorId) {
-      return res.status(400).json({ message: "docdirectorId is required" });
+    const idNum = Number(req.params.docdirectorId);
+    if (!req.params.docdirectorId || !Number.isInteger(idNum) || idNum <= 0) {
+      return res.status(400).json({ message: "Invalid docdirectorId" });
     }
 
-    if (closureStatusId === undefined || closureStatusId === null) {
+    const rawStatusId = req.body?.closureStatusId;
+    if (rawStatusId === undefined || rawStatusId === null || rawStatusId === "") {
       return res.status(400).json({ message: "closureStatusId is required" });
     }
 
-    // Step 1: Check if the document exists
-    const docdt = await prisma.docDirector.findUnique({
-      where: {
-        id: Number(docdirectorId),
-      },
+    const statusId = Number(rawStatusId);
+    if (!Number.isInteger(statusId) || statusId <= 0) {
+      return res.status(400).json({ message: "Invalid closureStatusId" });
+    }
+
+    // อัปเดต closureStatusId และลบ tracking (กรณี statusId === 3) ใน Transaction เดียวกัน
+    const updated = await prisma.$transaction(async (tx) => {
+      const doc = await tx.docDirector.update({
+        where: { id: idNum },
+        data: { closureStatusId: statusId },
+        include: { closureStatus: true },
+      });
+
+      if (statusId === 3) {
+        await tx.docdtTracking.deleteMany({
+          where: { docdtId: idNum },
+        });
+      }
+
+      return doc;
     });
 
-    if (!docdt) {
+    return res.status(200).json({ message: "Update successful!", data: updated });
+  } catch (err) {
+    if (err.code === "P2025") {
       return res.status(404).json({ message: "Document not found" });
     }
-
-    const statusId = Number(closureStatusId);
-
-    // Step 2: If status is 3, delete all trackings for this document
-    if (statusId === 3) {
-      await prisma.docdtTracking.deleteMany({
-        where: {
-          docdtId: Number(docdirectorId),
-        },
-      });
+    if (err.code === "P2003") {
+      return res.status(400).json({ message: "Invalid closureStatusId" });
     }
-
-    // Step 3: Update closureStatusId
-    const updated = await prisma.docDirector.update({
-      where: {
-        id: Number(docdirectorId),
-      },
-      data: {
-        closureStatusId: statusId,
-      },
-      include: {
-        closureStatus: true,
-      },
-    });
-
-    res.status(200).json({ message: "Update successful!", data: updated });
-  } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error", error: err.message });
+    console.error("Error updating closure status:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

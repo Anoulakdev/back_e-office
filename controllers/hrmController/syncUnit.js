@@ -1,6 +1,8 @@
 const prisma = require("../../prisma/prisma");
 const axios = require("axios");
 
+const BATCH_SIZE = 50;
+
 module.exports = async (req, res) => {
   try {
     // 1. Login
@@ -10,10 +12,10 @@ module.exports = async (req, res) => {
         username: process.env.USERNAME_API,
         password: process.env.PASSWORD_API,
       },
+      { timeout: 15000 },
     );
 
     const token = loginResponse?.data?.data?.accessToken;
-
     if (!token) {
       return res.status(401).json({
         success: false,
@@ -26,11 +28,11 @@ module.exports = async (req, res) => {
       `${process.env.URL_API}/organization-svc/unit/get`,
       {
         headers: { Authorization: `Bearer ${token}` },
+        timeout: 60000,
       },
     );
 
-    const unitsData = response.data.data;
-
+    const unitsData = response.data?.data;
     if (!Array.isArray(unitsData)) {
       return res.status(400).json({
         success: false,
@@ -38,77 +40,78 @@ module.exports = async (req, res) => {
       });
     }
 
-    // 3. Upsert
-    const existing = await prisma.unit.findMany({
-      select: { id: true },
-    });
+    // 3. ดึง lookup IDs พร้อมกันด้วย Promise.all และ Upsert เป็น batch
+    const [existing, divisions, offices] = await Promise.all([
+      prisma.unit.findMany({ select: { id: true } }),
+      prisma.division.findMany({ select: { id: true } }),
+      prisma.office.findMany({ select: { id: true } }),
+    ]);
 
     const existingIds = new Set(existing.map((d) => d.id));
-
-    const divisions = await prisma.division.findMany({
-      select: { id: true },
-    });
-
     const divisionIds = new Set(divisions.map((d) => d.id));
-
-    const offices = await prisma.office.findMany({
-      select: { id: true },
-    });
-
-    const officeIds = new Set(offices.map((d) => d.id));
+    const officeIds = new Set(offices.map((o) => o.id));
+    const seenIds = new Set();
 
     let updated = 0;
     let created = 0;
+    let skipped = 0;
 
-    await Promise.all(
-      unitsData.map(async (d) => {
-        const isNew = !existingIds.has(d.unit_id);
+    for (let i = 0; i < unitsData.length; i += BATCH_SIZE) {
+      const batch = unitsData.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (d) => {
+          const unitId = Number(d.unit_id);
+          if (!unitId || Number.isNaN(unitId) || seenIds.has(unitId)) {
+            skipped++;
+            return null;
+          }
+          seenIds.add(unitId);
 
-        if (isNew) {
-          created++;
-        } else {
-          updated++;
-        }
+          if (existingIds.has(unitId)) {
+            updated++;
+          } else {
+            created++;
+            existingIds.add(unitId);
+          }
 
-        const validDivisionId =
-          d.division_id && divisionIds.has(d.division_id)
-            ? d.division_id
-            : null;
+          const rawDivId = Number(d.division_id);
+          const validDivisionId =
+            rawDivId && divisionIds.has(rawDivId) ? rawDivId : null;
 
-        const validOfficeId =
-          d.office_id && officeIds.has(d.office_id)
-            ? d.office_id
-            : null;
+          const rawOfficeId = Number(d.office_id);
+          const validOfficeId =
+            rawOfficeId && officeIds.has(rawOfficeId) ? rawOfficeId : null;
 
-        return prisma.unit.upsert({
-          where: { id: d.unit_id },
-          update: {
-            unit_name: d.unit_name,
-            unit_code: d.unit_code,
-            unit_status: d.unit_status,
-            unit_type: d.unit_type,
-            divisionId: validDivisionId,
-            officeId: validOfficeId,
-          },
-          create: {
-            id: d.unit_id,
-            unit_name: d.unit_name,
-            unit_code: d.unit_code,
-            unit_status: d.unit_status,
-            unit_type: d.unit_type,
-            divisionId: validDivisionId,
-            officeId: validOfficeId,
-          },
-        });
-      }),
-    );
+          return prisma.unit.upsert({
+            where: { id: unitId },
+            update: {
+              unit_name: d.unit_name,
+              unit_code: d.unit_code,
+              unit_status: d.unit_status,
+              unit_type: d.unit_type,
+              divisionId: validDivisionId,
+              officeId: validOfficeId,
+            },
+            create: {
+              id: unitId,
+              unit_name: d.unit_name,
+              unit_code: d.unit_code,
+              unit_status: d.unit_status,
+              unit_type: d.unit_type,
+              divisionId: validDivisionId,
+              officeId: validOfficeId,
+            },
+          });
+        }),
+      );
+    }
 
     return res.status(200).json({
       success: true,
       total: unitsData.length,
       updated,
       created,
-      // skipped,
+      skipped,
       message: "unit sync completed",
     });
   } catch (err) {

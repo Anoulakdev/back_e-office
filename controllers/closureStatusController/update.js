@@ -2,29 +2,44 @@ const prisma = require("../../prisma/prisma");
 
 module.exports = async (req, res) => {
   try {
-    const { closureId } = req.params;
-    const { name } = req.body;
-
-    if (!closureId) {
-      return res.status(400).json({ message: "closureId is required" });
+    const closureIdNum = Number(req.params.closureId);
+    if (
+      !req.params.closureId ||
+      !Number.isInteger(closureIdNum) ||
+      closureIdNum <= 0
+    ) {
+      return res.status(400).json({ message: "Invalid closureId" });
     }
 
-    if (!name) {
+    const rawName = req.body?.name;
+    const name = typeof rawName === "string" ? rawName.trim() : "";
+    if (!name || name.length > 255) {
       return res.status(400).json({ message: "name is required" });
     }
 
-    const updated = await prisma.closureStatus.update({
+    const duplicate = await prisma.closureStatus.findFirst({
       where: {
-        id: Number(closureId),
+        name: { equals: name, mode: "insensitive" },
+        id: { not: closureIdNum },
       },
-      data: {
-        name,
-      },
+      select: { id: true },
     });
 
-    res.json({ message: "Updated Success!!", data: updated });
+    if (duplicate) {
+      return res.status(409).json({ message: "Closure status already exists" });
+    }
+
+    const updated = await prisma.closureStatus.update({
+      where: { id: closureIdNum },
+      data: { name },
+    });
+
+    return res.json({ message: "Updated Success!!", data: updated });
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error", error: err.message });
+    if (err.code === "P2025") {
+      return res.status(404).json({ message: "Closure status not found" });
+    }
+    console.error("Error updating closure status:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

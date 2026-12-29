@@ -134,6 +134,7 @@ model Department {
   id                Int           @id @default(autoincrement())
   department_name   String?       @db.VarChar(255)
   department_code   String?       @db.VarChar(50)
+  short_name        String?       @db.VarChar(255)
   department_status String        @default("A") @db.VarChar(50)
   divisions         Division[]
   employees         Employee[]
@@ -170,6 +171,7 @@ model Office {
   office_name   String?    @db.VarChar(255)
   office_code   String?    @db.VarChar(50)
   office_status String     @default("A") @db.VarChar(50)
+  short_name    String?    @db.VarChar(255)
   divisionId    Int?
   division      Division?  @relation(fields: [divisionId], references: [id])
   units         Unit[]

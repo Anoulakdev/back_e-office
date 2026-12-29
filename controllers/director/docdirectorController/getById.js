@@ -1,29 +1,18 @@
-const fs = require("fs");
-const prisma = require("../../../prisma/prisma");
-const multer = require("multer");
-const path = require("path");
 const moment = require("moment-timezone");
+const prisma = require("../../../prisma/prisma");
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, "./uploads/document");
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
-  },
-});
-
-const upload = multer({ storage: storage }).single("docdt_file");
+const formatDate = (date) =>
+  date ? moment(date).tz("Asia/Vientiane").format() : null;
 
 module.exports = async (req, res) => {
   try {
-    const { docdirectorId } = req.params;
+    const idNum = Number(req.params.docdirectorId);
+    if (!req.params.docdirectorId || !Number.isInteger(idNum) || idNum <= 0) {
+      return res.status(400).json({ message: "Invalid docdirectorId" });
+    }
 
     const docdt = await prisma.docDirector.findUnique({
-      where: {
-        id: Number(docdirectorId),
-      },
+      where: { id: idNum },
       include: {
         priority: true,
         doctype: true,
@@ -47,6 +36,7 @@ module.exports = async (req, res) => {
           },
         },
         docdtlogs: {
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           include: {
             docstatus: true,
             assigner: {
@@ -84,17 +74,13 @@ module.exports = async (req, res) => {
       return res.status(404).json({ message: "document not found" });
     }
 
-    // Format dates
-    const formattedDocs = {
+    return res.json({
       ...docdt,
-      createdAt: moment(docdt.createdAt).tz("Asia/Vientiane").format(),
-      updatedAt: moment(docdt.updatedAt).tz("Asia/Vientiane").format(),
-    };
-
-    res.json(formattedDocs);
+      createdAt: formatDate(docdt.createdAt),
+      updatedAt: formatDate(docdt.updatedAt),
+    });
   } catch (err) {
-    // err
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error fetching docdirector:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

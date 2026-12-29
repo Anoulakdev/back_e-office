@@ -1,6 +1,10 @@
 const prisma = require("../../prisma/prisma");
 const axios = require("axios");
 
+const LARGE_DEPARTMENT_IDS = [10, 11, 12]; // ຝ່າຍຂະໜາດໃຫຍ່ (ພາກກາງ, ພາກເໜືອ, ພາກໃຕ້)
+const DB_BATCH_SIZE = 50;
+const HTTP_CONCURRENCY = 8;
+
 module.exports = async (req, res) => {
   try {
     // 1. Login
@@ -14,7 +18,6 @@ module.exports = async (req, res) => {
     );
 
     const token = loginResponse?.data?.data?.accessToken;
-
     if (!token) {
       return res.status(401).json({
         success: false,
@@ -26,35 +29,30 @@ module.exports = async (req, res) => {
     const department_id = req.body?.department_id || req.query?.department_id;
     const division_id = req.body?.division_id || req.query?.division_id;
 
-    // validate
-    if (department_id && isNaN(Number(department_id))) {
+    if (department_id && Number.isNaN(Number(department_id))) {
       return res.status(400).json({
         success: false,
         message: "department_id must be number",
       });
     }
-    if (division_id && isNaN(Number(division_id))) {
+    if (division_id && Number.isNaN(Number(division_id))) {
       return res.status(400).json({
         success: false,
         message: "division_id must be number",
       });
     }
 
-    // 2. Fetch employees
-    let employeesData = [];
-    const largeDepartmentIds = [10, 11, 12]; // ຝ່າຍຂະໜາດໃຫຍ່ (ພາກກາງ, ພາກເໜືອ, ພາກໃຕ້)
-
-    // Helper ດຶງຂໍ້ມູນພະນັກງານຕາມ division ແບບ reusable
+    // Helper ດຶງຂໍ້ມູນພະນັກງານຕາມ division
     const fetchByDivision = async (divId) => {
       try {
-        const res = await axios.get(
+        const response = await axios.get(
           `${process.env.URL_API}/organization-svc/employee/get?division_id=${divId}`,
           {
             headers: { Authorization: `Bearer ${token}` },
             timeout: 60000,
           },
         );
-        const data = res.data?.data?.employees || res.data?.data;
+        const data = response.data?.data?.employees || response.data?.data;
         return Array.isArray(data) ? data : [];
       } catch (divErr) {
         console.error(`Fetch division ${divId} error:`, divErr.message);
@@ -62,102 +60,72 @@ module.exports = async (req, res) => {
       }
     };
 
-    if (division_id) {
-      // ກໍລະນີສົ່ງ division_id ມາໂດຍກົງ
-      const response = await axios.get(
-        `${process.env.URL_API}/organization-svc/employee/get?division_id=${division_id}`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-          timeout: 60000,
-        },
-      );
-      const data = response.data?.data?.employees || response.data?.data;
-      if (Array.isArray(data)) {
-        employeesData = data;
+    // ດຶງຫຼາຍ division ແບບຈຳກັດ concurrency ເພື່ອບໍ່ໃຫ້ HRM ປາຍທາງ timeout
+    const fetchDivisionsInBatches = async (divisions) => {
+      const collected = [];
+      for (let i = 0; i < divisions.length; i += HTTP_CONCURRENCY) {
+        const chunk = divisions.slice(i, i + HTTP_CONCURRENCY);
+        const results = await Promise.all(
+          chunk.map((div) => fetchByDivision(div.id)),
+        );
+        for (const list of results) {
+          collected.push(...list);
+        }
       }
-    } else if (department_id) {
-      const depIdNum = Number(department_id);
+      return collected;
+    };
 
-      // ຖ້າເປັນຝ່າຍຂະໜາດໃຫຍ່ (10, 11, 12) ໃຫ້ດຶງພ້ອມກັນແບບ Parallel (Promise.all) ເພື່ອປ້ອງກັນ 504 Gateway Time-out
-      if (largeDepartmentIds.includes(depIdNum)) {
+    const fetchByDepartmentWithFallback = async (depIdNum) => {
+      if (LARGE_DEPARTMENT_IDS.includes(depIdNum)) {
         const divisions = await prisma.division.findMany({
           where: { departmentId: depIdNum },
-          select: { id: true, division_name: true },
+          select: { id: true },
         });
-
-        const divisionResults = await Promise.all(
-          divisions.map((div) => fetchByDivision(div.id)),
-        );
-        for (const data of divisionResults) {
-          employeesData.push(...data);
-        }
-      } else {
-        // ຝ່າຍທົ່ວໄປ: ດຶງໂດຍກົງ, ຖ້າເກີດ timeout ໃຫ້ fallback ມາດຶງທີລະ division ແບບ Parallel
-        try {
-          const response = await axios.get(
-            `${process.env.URL_API}/organization-svc/employee/get?department_id=${depIdNum}`,
-            {
-              headers: { Authorization: `Bearer ${token}` },
-              timeout: 60000,
-            },
-          );
-          const data = response.data?.data?.employees || response.data?.data;
-          if (Array.isArray(data)) {
-            employeesData = data;
-          }
-        } catch (fetchErr) {
-          const divisions = await prisma.division.findMany({
-            where: { departmentId: depIdNum },
-            select: { id: true },
-          });
-
-          if (divisions.length > 0) {
-            const divisionResults = await Promise.all(
-              divisions.map((div) => fetchByDivision(div.id)),
-            );
-            for (const data of divisionResults) {
-              employeesData.push(...data);
-            }
-          } else {
-            throw fetchErr;
-          }
-        }
+        return fetchDivisionsInBatches(divisions);
       }
+
+      try {
+        const response = await axios.get(
+          `${process.env.URL_API}/organization-svc/employee/get?department_id=${depIdNum}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            timeout: 60000,
+          },
+        );
+        const data = response.data?.data?.employees || response.data?.data;
+        return Array.isArray(data) ? data : [];
+      } catch (fetchErr) {
+        console.warn(
+          `Fetch dept ${depIdNum} failed (${fetchErr.message}), falling back to divisions`,
+        );
+        const divisions = await prisma.division.findMany({
+          where: { departmentId: depIdNum },
+          select: { id: true },
+        });
+        if (divisions.length > 0) {
+          return fetchDivisionsInBatches(divisions);
+        }
+        return [];
+      }
+    };
+
+    // 2. Fetch employees
+    let employeesData = [];
+
+    if (division_id) {
+      const divIdNum = Number(division_id);
+      employeesData = await fetchByDivision(divIdNum);
+    } else if (department_id) {
+      employeesData = await fetchByDepartmentWithFallback(
+        Number(department_id),
+      );
     } else {
-      // ກໍລະນີບໍ່ລະບຸ department_id: loop ດຶງທຸກ department
       const departments = await prisma.department.findMany({
         select: { id: true },
       });
-
       for (const dep of departments) {
-        if (largeDepartmentIds.includes(dep.id)) {
-          const divisions = await prisma.division.findMany({
-            where: { departmentId: dep.id },
-            select: { id: true },
-          });
-          const divisionResults = await Promise.all(
-            divisions.map((div) => fetchByDivision(div.id)),
-          );
-          for (const data of divisionResults) {
-            employeesData.push(...data);
-          }
-        } else {
-          try {
-            const res = await axios.get(
-              `${process.env.URL_API}/organization-svc/employee/get?department_id=${dep.id}`,
-              {
-                headers: { Authorization: `Bearer ${token}` },
-                timeout: 60000,
-              },
-            );
-            const data = res.data?.data?.employees || res.data?.data;
-            if (Array.isArray(data)) {
-              employeesData.push(...data);
-            }
-          } catch (err) {
-            console.error(`Fetch dept ${dep.id} error:`, err.message);
-          }
-        }
+        const deptEmps = await fetchByDepartmentWithFallback(dep.id);
+        employeesData.push(...deptEmps);
       }
     }
 
@@ -168,7 +136,7 @@ module.exports = async (req, res) => {
       });
     }
 
-    // 3. Upsert
+    // 3. ກຽມ Lookup Sets ພ້ອມກັນດ້ວຍ Promise.all
     const [
       existing,
       positions,
@@ -178,7 +146,7 @@ module.exports = async (req, res) => {
       units,
       subunits,
     ] = await Promise.all([
-      prisma.employee.findMany({ select: { id: true } }),
+      prisma.employee.findMany({ select: { id: true, emp_code: true } }),
       prisma.position.findMany({ select: { id: true } }),
       prisma.department.findMany({ select: { id: true } }),
       prisma.division.findMany({ select: { id: true } }),
@@ -195,33 +163,53 @@ module.exports = async (req, res) => {
     const unitIds = new Set(units.map((u) => u.id));
     const subunitIds = new Set(subunits.map((u) => u.id));
 
-    let updated = 0;
-    let created = 0;
+    // ຕັດພະນັກງານຊ້ຳ (emp_id / emp_code) ແລະ ກັ່ນຕອງສະເພາະຜູ້ປະຈຳການ (emps_id = 1)
+    const seenEmpIds = new Set();
+    const seenEmpCodes = new Set();
+    const validEmployees = [];
     let skipped = 0;
 
+    for (const d of employeesData) {
+      const empId = Number(d.emp_id);
+      const empsId = Number(
+        d.office?.employeeStatus?.emps_id || d.office?.emps_id,
+      );
+      const empCode =
+        typeof d.emp_code === "string" ? d.emp_code.trim() : "";
+      const firstName =
+        typeof d.first_name_la === "string" ? d.first_name_la.trim() : "";
+      const lastName =
+        typeof d.last_name_la === "string" ? d.last_name_la.trim() : "";
+
+      if (
+        !empId ||
+        Number.isNaN(empId) ||
+        empsId !== 1 ||
+        !empCode ||
+        !firstName ||
+        !lastName ||
+        seenEmpIds.has(empId) ||
+        seenEmpCodes.has(empCode)
+      ) {
+        skipped++;
+        continue;
+      }
+
+      seenEmpIds.add(empId);
+      seenEmpCodes.add(empCode);
+      validEmployees.push({ ...d, empId, empCode, firstName, lastName });
+    }
+
+    let updated = 0;
+    let created = 0;
+    let failed = 0;
+
     // ແບ່ງ batch upsert ເທື່ອລະ 50 ຄົນ ເພື່ອບໍ່ໃຫ້ DB connection pool ເຕັມ
-    const batchSize = 50;
-    for (let i = 0; i < employeesData.length; i += batchSize) {
-      const batch = employeesData.slice(i, i + batchSize);
+    for (let i = 0; i < validEmployees.length; i += DB_BATCH_SIZE) {
+      const batch = validEmployees.slice(i, i + DB_BATCH_SIZE);
       await Promise.all(
         batch.map(async (d) => {
-          const empId = Number(d.emp_id);
-          const empsId = Number(
-            d.office?.employeeStatus?.emps_id || d.office?.emps_id,
-          );
-          // ກັ່ນຕອງສະເພາະພະນັກງານທີ່ປະຈຳການ (emps_id = 1)
-          if (!empId || empsId !== 1) {
-            skipped++;
-            return null;
-          }
-
-          const isNew = !existingIds.has(empId);
-
-          if (isNew) {
-            created++;
-          } else {
-            updated++;
-          }
+          const { empId, empCode, firstName, lastName } = d;
 
           const rawPosId = Number(d.office?.pos_id);
           const rawDepId = Number(d.office?.department_id);
@@ -242,49 +230,53 @@ module.exports = async (req, res) => {
             rawSubUnitId && subunitIds.has(rawSubUnitId) ? rawSubUnitId : null;
 
           const gender = d.gender === "Female" ? "Female" : "Male";
+          const empimg = d.image
+            ? `${process.env.URL_API}/organization-svc/employee/getEmpImg/${empCode}/${d.image}`
+            : null;
+          const now = new Date();
+          const createdAt = d.created_at ? new Date(d.created_at) : now;
 
-          return prisma.employee.upsert({
-            where: { id: empId },
-            update: {
-              first_name: d.first_name_la,
-              last_name: d.last_name_la,
-              emp_code: d.emp_code,
-              gender: gender,
-              posId: posId,
-              departmentId: departmentId,
-              divisionId: divisionId,
-              officeId: officeId,
-              unitId: unitId,
-              subunitId: subunitId,
-              tel: d.phone || null,
-              email: d.email || null,
-              empimg: d.image
-                ? `${process.env.URL_API}/organization-svc/employee/getEmpImg/${d.emp_code}/${d.image}`
-                : null,
-              createdAt: d.created_at ? new Date(d.created_at) : new Date(),
-              updatedAt: d.created_at ? new Date(d.created_at) : new Date(),
-            },
-            create: {
-              id: empId,
-              first_name: d.first_name_la,
-              last_name: d.last_name_la,
-              emp_code: d.emp_code,
-              gender: gender,
-              posId: posId,
-              departmentId: departmentId,
-              divisionId: divisionId,
-              officeId: officeId,
-              unitId: unitId,
-              subunitId: subunitId,
-              tel: d.phone || null,
-              email: d.email || null,
-              empimg: d.image
-                ? `${process.env.URL_API}/organization-svc/employee/getEmpImg/${d.emp_code}/${d.image}`
-                : null,
-              createdAt: d.created_at ? new Date(d.created_at) : new Date(),
-              updatedAt: d.created_at ? new Date(d.created_at) : new Date(),
-            },
-          });
+          const payload = {
+            first_name: firstName,
+            last_name: lastName,
+            emp_code: empCode,
+            gender,
+            posId,
+            departmentId,
+            divisionId,
+            officeId,
+            unitId,
+            subunitId,
+            tel: d.phone || null,
+            email: d.email || null,
+            empimg,
+            updatedAt: now,
+          };
+
+          try {
+            await prisma.employee.upsert({
+              where: { id: empId },
+              update: payload,
+              create: {
+                id: empId,
+                ...payload,
+                createdAt: Number.isNaN(createdAt.getTime()) ? now : createdAt,
+              },
+            });
+
+            if (existingIds.has(empId)) {
+              updated++;
+            } else {
+              created++;
+              existingIds.add(empId);
+            }
+          } catch (rowErr) {
+            failed++;
+            console.error(
+              `Upsert employee id=${empId} (${empCode}) failed:`,
+              rowErr.message,
+            );
+          }
         }),
       );
     }
@@ -295,6 +287,7 @@ module.exports = async (req, res) => {
       updated,
       created,
       skipped,
+      failed,
       message: "employee sync completed",
     });
   } catch (err) {

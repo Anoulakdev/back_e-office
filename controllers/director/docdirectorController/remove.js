@@ -1,73 +1,91 @@
 const fs = require("fs").promises;
-const fsSync = require("fs");
-const prisma = require("../../../prisma/prisma");
 const path = require("path");
+const prisma = require("../../../prisma/prisma");
+
+const safeUnlink = async (filePath) => {
+  try {
+    await fs.unlink(filePath);
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      console.error("Error deleting file:", filePath, err.message);
+    }
+  }
+};
 
 module.exports = async (req, res) => {
   try {
-    const { docdirectorId } = req.params;
+    const idNum = Number(req.params.docdirectorId);
+    if (!req.params.docdirectorId || !Number.isInteger(idNum) || idNum <= 0) {
+      return res.status(400).json({ message: "Invalid docdirectorId" });
+    }
 
-    const docdt = await prisma.docDirector.findUnique({
-      where: {
-        id: Number(docdirectorId),
-      },
-    });
+    // 1. ดึงเฉพาะชื่อไฟล์ที่ต้องลบพร้อมกันด้วย Promise.all
+    const [docdt, docdtLogs, docdtTrackings] = await Promise.all([
+      prisma.docDirector.findUnique({
+        where: { id: idNum },
+        select: { id: true, docdt_file: true },
+      }),
+      prisma.docdtLog.findMany({
+        where: { docdtId: idNum, docdtlog_file: { not: null } },
+        select: { docdtlog_file: true },
+      }),
+      prisma.docdtTracking.findMany({
+        where: { docdtId: idNum, docdtlog_file: { not: null } },
+        select: { docdtlog_file: true },
+      }),
+    ]);
 
     if (!docdt) {
       return res.status(404).json({ message: "Document not found" });
     }
 
-    // ลบไฟล์ของ docDirector แบบ Non-blocking Async
-    if (docdt.docdt_file) {
-      const filedocPath = path.join(
-        __dirname,
-        "../../../uploads/document",
-        docdt.docdt_file
-      );
-      if (fsSync.existsSync(filedocPath)) {
-        await fs.unlink(filedocPath).catch((err) => console.error("Error deleting doc file:", err.message));
-      }
-    }
-
-    // ค้นหา logs ที่เกี่ยวข้อง
-    const docdtLogs = await prisma.docdtLog.findMany({
-      where: { docdtId: Number(docdirectorId) },
-    });
-
-    // ลบไฟล์ของแต่ละ log โดยไม่ให้บล็อก Event Loop
-    const deletedFiles = new Set();
-    for (const log of docdtLogs) {
-      if (log.docdtlog_file) {
-        const logFilePath = path.join(
-          __dirname,
-          "../../../uploads/documentlog",
-          log.docdtlog_file
-        );
-
-        if (!deletedFiles.has(log.docdtlog_file) && fsSync.existsSync(logFilePath)) {
-          deletedFiles.add(log.docdtlog_file);
-          await fs.unlink(logFilePath).catch((err) => console.error("Error deleting log file:", err.message));
-        }
-      }
-    }
-
+    // 2. ลบข้อมูลในฐานข้อมูลให้สำเร็จก่อนใน Transaction เดียว
     await prisma.$transaction([
-      prisma.docdtLog.deleteMany({
-        where: { docdtId: Number(docdirectorId) },
-      }),
-      prisma.docdtTracking.deleteMany({
-        where: { docdtId: Number(docdirectorId) },
-      }),
-      prisma.docDirector.delete({
-        where: {
-          id: Number(docdirectorId),
-        },
-      }),
+      prisma.docdtLog.deleteMany({ where: { docdtId: idNum } }),
+      prisma.docdtTracking.deleteMany({ where: { docdtId: idNum } }),
+      prisma.docDirector.delete({ where: { id: idNum } }),
     ]);
 
-    res.status(200).json({ message: "Document deleted successfully!" });
+    // 3. ลบไฟล์ทั้งหมดบน Disk แบบ Parallel (non-blocking) หลังจากลบ DB สำเร็จแล้ว
+    const filesToDelete = [];
+
+    if (docdt.docdt_file) {
+      filesToDelete.push(
+        path.join(
+          __dirname,
+          "../../../uploads/document",
+          path.basename(docdt.docdt_file),
+        ),
+      );
+    }
+
+    const uniqueLogFiles = new Set([
+      ...docdtLogs.map((l) => l.docdtlog_file),
+      ...docdtTrackings.map((t) => t.docdtlog_file),
+    ]);
+
+    for (const filename of uniqueLogFiles) {
+      if (filename) {
+        filesToDelete.push(
+          path.join(
+            __dirname,
+            "../../../uploads/documentlog",
+            path.basename(filename),
+          ),
+        );
+      }
+    }
+
+    if (filesToDelete.length > 0) {
+      await Promise.allSettled(filesToDelete.map(safeUnlink));
+    }
+
+    return res.status(200).json({ message: "Document deleted successfully!" });
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    if (err.code === "P2025") {
+      return res.status(404).json({ message: "Document not found" });
+    }
+    console.error("Error deleting document:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

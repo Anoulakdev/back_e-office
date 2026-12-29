@@ -1,167 +1,163 @@
-const { PrismaClient } = require("@prisma/client");
-const axios = require("axios");
+require("dotenv").config();
 const bcrypt = require("bcrypt");
+const prisma = require("./prisma");
 
-const prisma = new PrismaClient();
+const BATCH_SIZE = 50;
 
-async function loginAndGetToken() {
-  try {
-    const loginResponse = await axios.post(
-      `${process.env.URL_API}/auth-svc/auth/login`,
-      {
-        username: process.env.USERNAME_API,
-        password: process.env.PASSWORD_API,
-      }
-    );
+const ROLE_BY_POS_ID = [
+  { roleId: 4, posIds: new Set([2, 3]) },
+  { roleId: 11, posIds: new Set([4]) },
+  { roleId: 6, posIds: new Set([5, 6, 7, 9, 10, 11, 105]) },
+  {
+    roleId: 7,
+    posIds: new Set([
+      13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 90, 99, 103, 100,
+    ]),
+  },
+  {
+    roleId: 8,
+    posIds: new Set([
+      22, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40,
+    ]),
+  },
+  { roleId: 9, posIds: new Set([44, 50, 91, 45, 51, 52, 102]) },
+  {
+    roleId: 10,
+    posIds: new Set([
+      55, 56, 57, 58, 59, 60, 64, 65, 66, 68, 69, 70, 71, 72, 73, 75, 76, 81,
+      88, 89, 93, 94, 95, 96, 97, 23, 1, 8, 42,
+    ]),
+  },
+];
 
-    const token = loginResponse.data.data.accessToken;
-    return token;
-  } catch (error) {
-    console.error("Error during login:", error.message);
-    throw error;
+const RANK1_POS_IDS = new Set([
+  2, 6, 7, 5, 105, 103, 16, 18, 14, 13, 19, 20, 22, 106, 26, 112, 107, 28, 29,
+  30, 31, 32, 33, 90, 34, 41, 43, 104, 49, 44, 91, 45, 57, 102, 55, 56, 100,
+  114,
+]);
+
+const RANK2_POS_IDS = new Set([
+  3, 9, 10, 11, 12, 15, 17, 21, 24, 25, 27, 35, 36, 37, 38, 39, 40, 47, 48, 50,
+  51, 52, 54, 99,
+]);
+
+const resolveRoleId = (posId, validRoleIds) => {
+  if (!posId) return undefined;
+  for (const group of ROLE_BY_POS_ID) {
+    if (group.posIds.has(posId)) {
+      return validRoleIds.has(group.roleId) ? group.roleId : undefined;
+    }
   }
-}
+  return undefined;
+};
+
+const resolveRankId = (posId, validRankIds) => {
+  if (!posId) return undefined;
+  if (RANK1_POS_IDS.has(posId)) {
+    return validRankIds.has(1) ? 1 : undefined;
+  }
+  if (RANK2_POS_IDS.has(posId)) {
+    return validRankIds.has(2) ? 2 : undefined;
+  }
+  return undefined;
+};
 
 async function seedUser() {
-  try {
-    const token = await loginAndGetToken();
+  // โหลดข้อมูลพนักงานจาก DB ตรงๆ พร้อม Lookup Sets ของ Role, Rank และ User เดิมในครั้งเดียว
+  const [employees, existingUsers, roles, ranks, hashPassword] =
+    await Promise.all([
+      prisma.employee.findMany({
+        select: {
+          id: true,
+          emp_code: true,
+          posId: true,
+        },
+        orderBy: { id: "asc" },
+      }),
+      prisma.user.findMany({ select: { username: true } }),
+      prisma.role.findMany({ select: { id: true } }),
+      prisma.rank.findMany({ select: { id: true } }),
+      bcrypt.hash(process.env.DEFAULT_PASSWORD || "123456", 10),
+    ]);
 
-    // 1️⃣ ดึง department ทั้งหมดแบบ dynamic
-    const departmentResponse = await axios.get(
-      `${process.env.URL_API}/organization-svc/department/get`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    const departments = departmentResponse.data.data;
+  const existingUsernames = new Set(existingUsers.map((u) => u.username));
+  const validRoleIds = new Set(roles.map((r) => r.id));
+  const validRankIds = new Set(ranks.map((r) => r.id));
+  const seenUsernames = new Set();
 
-    if (!departments || !Array.isArray(departments)) {
-      console.error(
-        "❌ Departments data is empty or invalid:",
-        departmentResponse.data
-      );
-      return;
-    }
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+  let failed = 0;
 
-    const departmentIds = departments.map((dep) => dep.department_id);
+  for (let i = 0; i < employees.length; i += BATCH_SIZE) {
+    const batch = employees.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (emp) => {
+        const username =
+          typeof emp.emp_code === "string" ? emp.emp_code.trim() : "";
 
-    const salt = await bcrypt.genSalt(10);
-    const hashPassword = await bcrypt.hash("EDL1234", salt);
-
-    for (const departmentId of departmentIds) {
-      console.log(`Fetching data for department_id: ${departmentId}`);
-
-      const response = await axios.get(
-        `${process.env.URL_API}/organization-svc/employee/get?department_id=${departmentId}`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
+        if (!username || seenUsernames.has(username)) {
+          skipped++;
+          return;
         }
-      );
+        seenUsernames.add(username);
 
-      const usersData = response.data.data.employees;
+        const roleId = resolveRoleId(emp.posId, validRoleIds);
+        const rankId = resolveRankId(emp.posId, validRankIds);
+        const now = new Date();
 
-      for (const userData of usersData) {
-        if (userData.office.unit_id !== 0 && userData.office.unit_id !== null) {
-          const unitExists = await prisma.unit.findUnique({
-            where: { id: userData.office.unit_id },
+        try {
+          await prisma.user.upsert({
+            where: { username },
+            update: {
+              employee_code: username,
+              employeeId: emp.id,
+              ...(roleId !== undefined && { roleId }),
+              ...(rankId !== undefined && { rankId }),
+              updatedAt: now,
+            },
+            create: {
+              username,
+              password: hashPassword,
+              employee_code: username,
+              employeeId: emp.id,
+              roleId: roleId ?? null,
+              rankId: rankId ?? null,
+              createdAt: now,
+              updatedAt: now,
+            },
           });
-          if (!unitExists) {
-            console.error(
-              `Office with ID ${userData.office.unit_id} does not exist. Skipping...`
-            );
-            continue;
+
+          if (existingUsernames.has(username)) {
+            updated++;
+          } else {
+            created++;
+            existingUsernames.add(username);
           }
+        } catch (rowErr) {
+          failed++;
+          console.error(
+            `Upsert user username=${username} (empId=${emp.id}) failed:`,
+            rowErr.message,
+          );
         }
-
-        let roleId = undefined;
-        let rankId = undefined;
-        const posId = userData.office?.pos_id;
-
-        if ([2, 3].includes(posId)) {
-          roleId = 4;
-        } else if ([4].includes(posId)) {
-          roleId = 11;
-        } else if ([5, 6, 7, 9, 10, 11, 105].includes(posId)) {
-          roleId = 6;
-        } else if (
-          [
-            13, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 90, 99, 103, 100,
-          ].includes(posId)
-        ) {
-          roleId = 7;
-        } else if (
-          [22, 26, 27, 28, 29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40].includes(
-            posId
-          )
-        ) {
-          roleId = 8;
-        } else if ([44, 50, 91, 45, 51, 52, 102].includes(posId)) {
-          roleId = 9;
-        } else if (
-          [
-            55, 56, 57, 58, 59, 60, 64, 65, 66, 68, 69, 70, 71, 72, 73, 75, 76,
-            81, 88, 89, 93, 94, 95, 96, 97, 23, 1, 8, 42,
-          ].includes(posId)
-        ) {
-          roleId = 10;
-        }
-
-        if (
-          [
-            2, 6, 7, 5, 105, 103, 16, 18, 14, 13, 19, 20, 22, 106, 26, 112, 107,
-            28, 29, 30, 31, 32, 33, 90, 34, 41, 43, 104, 49, 44, 91, 45, 57,
-            102, 55, 56, 100, 114,
-          ].includes(posId)
-        ) {
-          rankId = 1;
-        } else if (
-          [
-            3, 9, 10, 11, 12, 15, 17, 21, 24, 25, 27, 35, 36, 37, 38, 39, 40,
-            47, 48, 50, 51, 52, 54, 99,
-          ].includes(posId)
-        ) {
-          rankId = 2;
-        }
-
-        await prisma.user.upsert({
-          where: { username: userData.emp_code },
-          update: {
-            username: userData.emp_code,
-            employee_code: userData.emp_code,
-            employeeId: userData.emp_id,
-            status: userData.status,
-            ...(roleId !== undefined && { roleId }),
-            ...(rankId !== undefined && { rankId }),
-            createdAt: userData.created_at
-              ? new Date(userData.created_at)
-              : new Date(),
-            updatedAt: userData.created_at
-              ? new Date(userData.created_at)
-              : new Date(),
-          },
-          create: {
-            username: userData.emp_code,
-            password: hashPassword, // ตรวจสอบว่าค่านี้มีอยู่แล้ว
-            employee_code: userData.emp_code,
-            employeeId: userData.emp_id,
-            status: userData.status,
-            roleId: roleId,
-            rankId: rankId,
-            createdAt: userData.created_at
-              ? new Date(userData.created_at)
-              : new Date(),
-            updatedAt: userData.created_at
-              ? new Date(userData.created_at)
-              : new Date(),
-          },
-        });
-
-        console.log(`Synchronized user: ${userData.first_name_la}`);
-      }
-    }
-  } catch (error) {
-    console.error("Error syncing users:", error.message);
-  } finally {
-    await prisma.$disconnect();
+      }),
+    );
   }
+
+  await prisma.$queryRaw`
+    SELECT setval(
+      pg_get_serial_sequence('"User"', 'id'),
+      COALESCE((SELECT MAX(id) FROM "User"), 1),
+      true
+    )::text
+  `;
+
+  console.log(
+    `[seedUser] total=${employees.length} created=${created} updated=${updated} skipped=${skipped} failed=${failed}`,
+  );
+  return { total: employees.length, created, updated, skipped, failed };
 }
 
 module.exports = seedUser;

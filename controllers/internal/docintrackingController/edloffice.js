@@ -1,8 +1,7 @@
 const fs = require("fs");
-const prisma = require("../../../prisma/prisma");
-const multer = require("multer");
 const path = require("path");
-const moment = require("moment-timezone");
+const multer = require("multer");
+const prisma = require("../../../prisma/prisma");
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
@@ -14,7 +13,93 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({ storage: storage }).single("docinlog_file");
+const upload = multer({ storage }).single("docinlog_file");
+
+// ---------------- Helper Functions ----------------
+
+const cleanupFile = (file) => {
+  if (!file?.path) return;
+  try {
+    if (fs.existsSync(file.path)) {
+      fs.unlinkSync(file.path);
+    }
+  } catch (err) {
+    console.error("Failed to remove uploaded file:", err);
+  }
+};
+
+const toIntOrNull = (val) => {
+  if (val === undefined || val === null || val === "") return null;
+  const num = Number(val);
+  return Number.isNaN(num) ? null : num;
+};
+
+const parseDateOrNull = (val) => {
+  if (!val) return null;
+  const d = new Date(val);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+const parseCodes = (val) => {
+  if (!val) return [];
+  let list = [];
+  if (Array.isArray(val)) {
+    list = val;
+  } else if (typeof val === "string") {
+    try {
+      const parsed = JSON.parse(val);
+      list = Array.isArray(parsed) ? parsed : [val];
+    } catch {
+      list = [val];
+    }
+  } else {
+    list = [val];
+  }
+  return [...new Set(list.map((c) => String(c).trim()).filter(Boolean))];
+};
+
+const resolveFileData = (file, docStatusNum, existingTracking) => {
+  const empty = {
+    docinlog_original: null,
+    docinlog_file: null,
+    docinlog_type: null,
+    docinlog_size: null,
+  };
+
+  if (file) {
+    return {
+      docinlog_original: Buffer.from(file.originalname, "latin1").toString(
+        "utf8",
+      ),
+      docinlog_file: file.filename,
+      docinlog_type: file.mimetype,
+      docinlog_size: file.size,
+    };
+  }
+
+  if (docStatusNum === 6 && existingTracking) {
+    if (existingTracking.docstatusId === 5) return empty;
+    if (existingTracking.docstatusId === 6) {
+      return {
+        docinlog_original: existingTracking.docinlog_original ?? null,
+        docinlog_file: existingTracking.docinlog_file ?? null,
+        docinlog_type: existingTracking.docinlog_type ?? null,
+        docinlog_size: existingTracking.docinlog_size ?? null,
+      };
+    }
+  } else if (docStatusNum === 7) {
+    return {
+      docinlog_original: existingTracking?.docinlog_original ?? null,
+      docinlog_file: existingTracking?.docinlog_file ?? null,
+      docinlog_type: existingTracking?.docinlog_type ?? null,
+      docinlog_size: existingTracking?.docinlog_size ?? null,
+    };
+  }
+
+  return empty;
+};
+
+// ---------------- Main Controller ----------------
 
 module.exports = async (req, res) => {
   upload(req, res, async function (err) {
@@ -27,244 +112,194 @@ module.exports = async (req, res) => {
         .status(500)
         .json({ message: "Unknown error", error: err.message });
     }
-    try {
-      const { docinId, receiverCode, docstatusId, description, dateline, docinlog_url } =
-        req.body;
 
-      if (!docinId) {
+    try {
+      // [ขั้นตอน 1] ตรวจสอบและแปลงข้อมูลจาก req.body
+      const {
+        docinId,
+        receiverCode,
+        docstatusId,
+        description,
+        dateline,
+        docinlog_url,
+      } = req.body;
+
+      const docIdNum = toIntOrNull(docinId);
+      if (!docIdNum) {
+        cleanupFile(req.file);
         return res.status(400).json({ message: "docinId is required" });
       }
 
-      // Normalize receiverCode (ຮອງຮັບ array, string, ຫຼື JSON string)
-      let receiverCodes = [];
-      if (receiverCode) {
-        if (Array.isArray(receiverCode)) {
-          receiverCodes = receiverCode;
-        } else if (typeof receiverCode === "string") {
-          try {
-            const parsed = JSON.parse(receiverCode);
-            receiverCodes = Array.isArray(parsed) ? parsed : [receiverCode];
-          } catch {
-            receiverCodes = [receiverCode];
-          }
-        }
-        receiverCodes = receiverCodes
-          .map((c) => String(c).trim())
-          .filter(Boolean);
+      const docStatusNum = toIntOrNull(docstatusId);
+      const receiverCodes = parseCodes(receiverCode);
+
+      const trackingWhere =
+        req.user.roleId === 2
+          ? { docinId: docIdNum, receiver: { roleId: 2 } }
+          : { docinId: docIdNum, receiverCode: req.user.username };
+
+      // [ขั้นตอน 2] ดึง existingTracking, docin และรายชื่อผู้รับพร้อมกันในรอบเดียว
+      const [existingTracking, docin, fetchedUsers] = await Promise.all([
+        prisma.docinTracking.findFirst({ where: trackingWhere }),
+        prisma.docInternal.findUnique({
+          where: { id: docIdNum },
+          select: { id: true },
+        }),
+        receiverCodes.length > 0
+          ? prisma.user.findMany({
+              where: {
+                OR: [
+                  { username: { in: receiverCodes } },
+                  { employee: { emp_code: { in: receiverCodes } } },
+                ],
+              },
+              include: { employee: true },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      if (!docin) {
+        cleanupFile(req.file);
+        return res.status(404).json({ message: "Document not found" });
       }
 
-      // ກວດສອບ docinTracking: ເຊັກສະເພາະກໍລະນີສົ່ງ docstatusId in [1, 2] ແລະ ຜູ້ຮັບມີເອກະສານຢູ່ໃນ tracking ແລ້ວ
-      if ([1, 2].includes(Number(docstatusId)) && receiverCodes.length > 0) {
-        const users = await prisma.user.findMany({
-          where: {
-            OR: [
-              { username: { in: receiverCodes } },
-              { employee: { emp_code: { in: receiverCodes } } },
-            ],
-          },
-          include: { employee: true },
-        });
-
-        const allCandidateCodes = new Set(receiverCodes);
-        for (const u of users) {
-          if (u.username) allCandidateCodes.add(u.username);
-          if (u.employee?.emp_code) allCandidateCodes.add(u.employee.emp_code);
-        }
-
-        const existingInTracking = await prisma.docinTracking.findFirst({
-          where: {
-            docinId: Number(docinId),
-            docstatusId: { in: [1, 2] },
-            receiverCode: { in: Array.from(allCandidateCodes) },
-          },
-        });
-
-        if (existingInTracking) {
-          if (req.file && fs.existsSync(req.file.path)) {
-            fs.unlinkSync(req.file.path);
-          }
-          return res.status(400).json({
-            message: "ເອກະສານໄດ້ມອບໝາຍໃຫ້ທ່ານນີ້ແລ້ວ",
-          });
-        }
-      }
-
-      let logTransactions = [];
-      let existingTracking = null;
-
-      if (req.user.roleId === 2) {
-        existingTracking = await prisma.docinTracking.findFirst({
-          where: {
-            docinId: Number(docinId),
-            receiver: {
-              roleId: 2,
-            },
-          },
-        });
-      } else {
-        existingTracking = await prisma.docinTracking.findFirst({
-          where: {
-            docinId: Number(docinId),
-            receiverCode: req.user.username,
-          },
-        });
-      }
-
-      const docin = await prisma.docInternal.findUnique({
-        where: {
-          id: Number(docinId),
-        },
-      });
-
+      // [ขั้นตอน 3] กรณีมีการระบุผู้รับ (receiverCode)
       if (receiverCodes.length > 0) {
-        const users = await prisma.user.findMany({
-          where: { username: { in: receiverCodes } },
-          include: { employee: true },
-        });
-        const userMap = new Map(users.map((u) => [u.username, u]));
+        const userByUsername = new Map();
+        const userByEmpCode = new Map();
+        for (const u of fetchedUsers) {
+          if (u.username) userByUsername.set(u.username, u);
+          if (u.employee?.emp_code) userByEmpCode.set(u.employee.emp_code, u);
+        }
 
-        for (const receiverC of receiverCodes) {
-          const user = userMap.get(receiverC);
-
+        const resolvedUsers = [];
+        const allCandidateCodes = new Set(receiverCodes);
+        for (const code of receiverCodes) {
+          const user = userByUsername.get(code) || userByEmpCode.get(code);
           if (!user) {
+            cleanupFile(req.file);
             return res.status(404).json({ message: "ບໍ່ພົບເຫັນພະນັກງານ" });
           }
-
-          const datelineValue = dateline
-            ? new Date(dateline)
-            : existingTracking?.dateline
-              ? new Date(existingTracking.dateline)
-              : null;
-
-          let docinlogfileData = {
-            docinlog_original: null,
-            docinlog_file: null,
-            docinlog_type: null,
-            docinlog_size: null,
-          };
-
-          if (req.file) {
-            docinlogfileData = {
-              docinlog_original: Buffer.from(
-                req.file.originalname,
-                "latin1"
-              ).toString("utf8"),
-              docinlog_file: req.file.filename,
-              docinlog_type: req.file.mimetype,
-              docinlog_size: req.file.size,
-            };
-          } else if (Number(docstatusId) === 6) {
-            if (existingTracking) {
-              if (existingTracking.docstatusId === 5) {
-                docinlogfileData = {
-                  docinlog_original: null,
-                  docinlog_file: null,
-                  docinlog_type: null,
-                  docinlog_size: null,
-                };
-              } else if (existingTracking.docstatusId === 6) {
-                docinlogfileData = {
-                  docinlog_original: existingTracking.docinlog_original ?? null,
-                  docinlog_file: existingTracking.docinlog_file ?? null,
-                  docinlog_type: existingTracking.docinlog_type ?? null,
-                  docinlog_size: existingTracking.docinlog_size ?? null,
-                };
-              }
-            }
-          } else if (Number(docstatusId) === 7) {
-            docinlogfileData = {
-              docinlog_original: existingTracking?.docinlog_original ?? null,
-              docinlog_file: existingTracking?.docinlog_file ?? null,
-              docinlog_type: existingTracking?.docinlog_type ?? null,
-              docinlog_size: existingTracking?.docinlog_size ?? null,
-            };
+          if (user.username) allCandidateCodes.add(user.username);
+          if (user.employee?.emp_code) {
+            allCandidateCodes.add(user.employee.emp_code);
           }
+          resolvedUsers.push(user);
+        }
 
+        // ตรวจสอบการมอบหมายซ้ำใน docinTracking เฉพาะสถานะ 1 หรือ 2
+        if ([1, 2].includes(docStatusNum)) {
+          const existingInTracking = await prisma.docinTracking.findFirst({
+            where: {
+              docinId: docIdNum,
+              docstatusId: { in: [1, 2] },
+              receiverCode: { in: Array.from(allCandidateCodes) },
+            },
+            select: { id: true },
+          });
+
+          if (existingInTracking) {
+            cleanupFile(req.file);
+            return res.status(400).json({
+              message: "ເອກະສານໄດ້ມອບໝາຍໃຫ້ທ່ານນີ້ແລ້ວ",
+            });
+          }
+        }
+
+        const datelineValue =
+          parseDateOrNull(dateline) ??
+          parseDateOrNull(existingTracking?.dateline);
+        const docinlogfileData = resolveFileData(
+          req.file,
+          docStatusNum,
+          existingTracking,
+        );
+
+        const logTransactions = [];
+        for (const user of resolvedUsers) {
           logTransactions.push(
             prisma.docinLog.create({
               data: {
-                docinId: Number(docinId),
+                docinId: docIdNum,
                 assignerCode: req.user.username,
                 receiverCode: user.username,
-                rankId: user.rankId ? Number(user.rankId) : null,
-                roleId: user.roleId ? Number(user.roleId) : null,
-                positionId: user.employee.posId
-                  ? Number(user.employee.posId)
-                  : null,
-                docstatusId: Number(docstatusId),
+                rankId: toIntOrNull(user.rankId),
+                roleId: toIntOrNull(user.roleId),
+                positionId: toIntOrNull(user.employee?.posId),
+                docstatusId: docStatusNum,
                 dateline: datelineValue,
                 description: description ?? null,
-                departmentId: user.employee.departmentId
-                  ? Number(user.employee.departmentId)
-                  : null,
+                departmentId: toIntOrNull(user.employee?.departmentId),
                 ...docinlogfileData,
                 docinlog_url: docinlog_url ?? null,
               },
             }),
             prisma.docinTracking.create({
               data: {
-                docinId: Number(docinId),
+                docinId: docIdNum,
                 assignerCode: req.user.username,
                 receiverCode: user.username,
-                docstatusId: Number(docstatusId),
+                docstatusId: docStatusNum,
                 dateline: datelineValue,
                 description: description ?? null,
                 ...docinlogfileData,
                 docinlog_url: docinlog_url ?? null,
               },
-            })
+            }),
           );
         }
 
         if (existingTracking) {
           logTransactions.push(
-            prisma.docinTracking.delete({ where: { id: existingTracking.id } })
+            prisma.docinTracking.delete({ where: { id: existingTracking.id } }),
           );
         }
 
         const results = await prisma.$transaction(logTransactions);
-
-        res.status(201).json({
+        return res.status(201).json({
           message: "ມອບໝາຍເອກະສານສຳເລັດ",
           data: results,
         });
-      } else {
-        if (existingTracking) {
-          logTransactions.push(
-            prisma.docinLog.create({
-              data: {
-                docinId: Number(docinId),
-                assignerCode: req.user.username,
-                docstatusId: Number(docstatusId),
-                description: description ?? null,
-                viewed: true,
-                docinlog_original: req.file
-                  ? Buffer.from(req.file.originalname, "latin1").toString(
-                    "utf8"
-                  )
-                  : null,
-                docinlog_file: req.file ? req.file.filename : null,
-                docinlog_type: req.file ? req.file.mimetype : null,
-                docinlog_size: req.file ? req.file.size : null,
-                docinlog_url: docinlog_url ?? null,
-              },
-            })
-          );
-
-          logTransactions.push(
-            prisma.docinTracking.delete({ where: { id: existingTracking.id } })
-          );
-
-          const results = await prisma.$transaction(logTransactions);
-          return res.status(201).json({
-            message: "updated docstatus success",
-            data: results,
-          });
-        }
       }
+
+      // [ขั้นตอน 4] กรณีไม่มี receiverCode (ปิด/อัปเดตสถานะของ tracking ปัจจุบัน)
+      if (!existingTracking) {
+        cleanupFile(req.file);
+        return res.status(404).json({
+          message: "ບໍ່ພົບຂໍ້ມູນການຕິດຕາມເອກະສານ",
+        });
+      }
+
+      const results = await prisma.$transaction([
+        prisma.docinLog.create({
+          data: {
+            docinId: docIdNum,
+            assignerCode: req.user.username,
+            docstatusId: docStatusNum,
+            description: description ?? null,
+            viewed: true,
+            docinlog_original: req.file
+              ? Buffer.from(req.file.originalname, "latin1").toString("utf8")
+              : null,
+            docinlog_file: req.file ? req.file.filename : null,
+            docinlog_type: req.file ? req.file.mimetype : null,
+            docinlog_size: req.file ? req.file.size : null,
+            docinlog_url: docinlog_url ?? null,
+          },
+        }),
+        prisma.docinTracking.delete({ where: { id: existingTracking.id } }),
+      ]);
+
+      return res.status(201).json({
+        message: "updated docstatus success",
+        data: results,
+      });
     } catch (error) {
+      cleanupFile(req.file);
       console.error("Error assigning document:", error);
-      res.status(500).json({ message: "Server Error", error: error.message });
+      return res
+        .status(500)
+        .json({ message: "Server Error", error: error.message });
     }
   });
 };

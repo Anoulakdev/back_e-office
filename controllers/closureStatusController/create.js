@@ -2,26 +2,32 @@ const prisma = require("../../prisma/prisma");
 
 module.exports = async (req, res) => {
   try {
-    const { name } = req.body;
+    const rawName = req.body?.name;
+    const name = typeof rawName === "string" ? rawName.trim() : "";
 
-    // Validate input fields
-    if (!name) {
+    if (!name || name.length > 255) {
       return res.status(400).json({ message: "name is required" });
     }
 
-    // Create new ClosureStatus in the database
-    const newClosure = await prisma.closureStatus.create({
-      data: {
-        name,
-      },
+    const existing = await prisma.closureStatus.findFirst({
+      where: { name: { equals: name, mode: "insensitive" } },
+      select: { id: true },
     });
 
-    res.json({
+    if (existing) {
+      return res.status(409).json({ message: "Closure status already exists" });
+    }
+
+    const newClosure = await prisma.closureStatus.create({
+      data: { name },
+    });
+
+    return res.status(201).json({
       message: "Closure status created successfully!",
       data: newClosure,
     });
   } catch (err) {
     console.error("Server error:", err);
-    res.status(500).json({ message: "Server Error", error: err.message });
+    return res.status(500).json({ message: "Server Error" });
   }
 };

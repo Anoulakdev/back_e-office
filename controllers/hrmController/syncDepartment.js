@@ -1,6 +1,8 @@
 const prisma = require("../../prisma/prisma");
 const axios = require("axios");
 
+const BATCH_SIZE = 50;
+
 module.exports = async (req, res) => {
   try {
     // 1. Login
@@ -10,10 +12,10 @@ module.exports = async (req, res) => {
         username: process.env.USERNAME_API,
         password: process.env.PASSWORD_API,
       },
+      { timeout: 15000 },
     );
 
     const token = loginResponse?.data?.data?.accessToken;
-
     if (!token) {
       return res.status(401).json({
         success: false,
@@ -26,11 +28,11 @@ module.exports = async (req, res) => {
       `${process.env.URL_API}/organization-svc/department/get`,
       {
         headers: { Authorization: `Bearer ${token}` },
+        timeout: 60000,
       },
     );
 
-    const departmentsData = response.data.data;
-
+    const departmentsData = response.data?.data;
     if (!Array.isArray(departmentsData)) {
       return res.status(400).json({
         success: false,
@@ -38,48 +40,59 @@ module.exports = async (req, res) => {
       });
     }
 
-    // 3. Upsert
+    // 3. Upsert แบบแบ่ง batch ทีละ 50 รายการ (ไม่แตะ short_name ที่ตั้งเองใน DB)
     const existing = await prisma.department.findMany({
       select: { id: true },
     });
-
     const existingIds = new Set(existing.map((d) => d.id));
+    const seenIds = new Set();
 
     let updated = 0;
     let created = 0;
+    let skipped = 0;
 
-    await Promise.all(
-      departmentsData.map(async (d) => {
-        const isNew = !existingIds.has(d.department_id);
+    for (let i = 0; i < departmentsData.length; i += BATCH_SIZE) {
+      const batch = departmentsData.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (d) => {
+          const deptId = Number(d.department_id);
+          if (!deptId || Number.isNaN(deptId) || seenIds.has(deptId)) {
+            skipped++;
+            return null;
+          }
+          seenIds.add(deptId);
 
-        if (isNew) {
-          created++;
-        } else {
-          updated++;
-        }
+          if (existingIds.has(deptId)) {
+            updated++;
+          } else {
+            created++;
+            existingIds.add(deptId);
+          }
 
-        return prisma.department.upsert({
-          where: { id: d.department_id },
-          update: {
-            department_name: d.department_name,
-            department_code: d.department_code,
-            department_status: d.department_status,
-          },
-          create: {
-            id: d.department_id,
-            department_name: d.department_name,
-            department_code: d.department_code,
-            department_status: d.department_status,
-          },
-        });
-      }),
-    );
+          return prisma.department.upsert({
+            where: { id: deptId },
+            update: {
+              department_name: d.department_name,
+              department_code: d.department_code,
+              department_status: d.department_status,
+            },
+            create: {
+              id: deptId,
+              department_name: d.department_name,
+              department_code: d.department_code,
+              department_status: d.department_status,
+            },
+          });
+        }),
+      );
+    }
 
     return res.status(200).json({
       success: true,
       total: departmentsData.length,
       updated,
       created,
+      skipped,
       message: "Department sync completed",
     });
   } catch (err) {

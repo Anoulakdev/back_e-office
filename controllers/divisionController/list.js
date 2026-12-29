@@ -1,31 +1,32 @@
 const prisma = require("../../prisma/prisma");
+
 module.exports = async (req, res) => {
   try {
-    const { departmentId } = req.query;
+    const rawDeptId = req.query?.departmentId;
+    const where = {};
 
-    const filter = departmentId
-      ? {
-          where: { departmentId: Number(departmentId) },
-          include: {
-            department: true,
-          },
-          orderBy: {
-            division_code: "asc",
-          },
-        }
-      : {
-          include: {
-            department: true,
-          },
-          orderBy: {
-            division_code: "asc",
-          },
-        };
+    if (
+      rawDeptId !== undefined &&
+      rawDeptId !== "" &&
+      rawDeptId !== "null" &&
+      rawDeptId !== "undefined"
+    ) {
+      const deptIdNum = Number(rawDeptId);
+      if (!Number.isInteger(deptIdNum) || deptIdNum <= 0) {
+        return res.status(400).json({ message: "Invalid departmentId" });
+      }
+      where.departmentId = deptIdNum;
+    }
 
-    const Division = await prisma.division.findMany(filter);
-    res.json(Division);
+    const divisions = await prisma.division.findMany({
+      where,
+      include: { department: true },
+      orderBy: [{ division_code: "asc" }, { id: "asc" }],
+    });
+
+    return res.json(divisions);
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error listing divisions:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };

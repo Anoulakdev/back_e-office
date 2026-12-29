@@ -1,8 +1,30 @@
-const prisma = require("../../../prisma/prisma");
 const moment = require("moment-timezone");
+const prisma = require("../../../prisma/prisma");
+
+const toPositiveInt = (val) => {
+  if (
+    val === undefined ||
+    val === null ||
+    val === "" ||
+    val === "null" ||
+    val === "undefined"
+  ) {
+    return null;
+  }
+  const num = Number(val);
+  return Number.isInteger(num) && num > 0 ? num : null;
+};
+
+const formatDate = (date) =>
+  date ? moment(date).tz("Asia/Vientiane").format() : null;
 
 module.exports = async (req, res) => {
   try {
+    const username = req.user?.username;
+    if (!username) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
+
     const {
       search,
       priority,
@@ -10,111 +32,107 @@ module.exports = async (req, res) => {
       selectDateStart,
       selectDateEnd,
       doctypeId,
-      // page,
-      // limit,
+      page = 1,
+      limit = 10,
     } = req.query;
 
-    // แปลงค่า page & limit เป็นตัวเลข
-    // const pageNumber = Number(page) || 1;
-    // const pageSize = Number(limit) || 10;
+    const pageNumber = Math.max(1, parseInt(page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
+    const skip = (pageNumber - 1) * pageSize;
+    const take = pageSize;
 
-    // คำนวณค่าการแบ่งหน้า
-    // const skip = (pageNumber - 1) * pageSize;
-    // const take = pageSize;
-
-    // สร้างเงื่อนไข where
     const where = {
-      creatorCode: req.user.username,
+      creatorCode: username,
     };
 
-    if (doctypeId) {
-      where.doctypeId = Number(doctypeId);
+    const doctypeIdNum = toPositiveInt(doctypeId);
+    if (doctypeIdNum) {
+      where.doctypeId = doctypeIdNum;
     }
 
-    if (search) {
+    const trimmedSearch = typeof search === "string" ? search.trim() : "";
+    if (trimmedSearch) {
       where.OR = [
-        { docdt_no: { contains: search, mode: "insensitive" } },
-        { docdt_title: { contains: search, mode: "insensitive" } },
+        { docdt_no: { contains: trimmedSearch, mode: "insensitive" } },
+        { docdt_title: { contains: trimmedSearch, mode: "insensitive" } },
       ];
     }
 
-    if (priority) {
-      where.priorityId = Number(priority);
+    const priorityNum = toPositiveInt(priority);
+    if (priorityNum) {
+      where.priorityId = priorityNum;
     }
 
-    if (assignto) {
-      where.assignto = Number(assignto);
-    } else if (assignto === null || assignto === "null") {
+    if (assignto === null || assignto === "null") {
       where.assignto = null;
+    } else if (assignto !== undefined && assignto !== "") {
+      const assignNum = Number(assignto);
+      if (Number.isInteger(assignNum)) {
+        where.assignto = assignNum;
+      }
     }
 
     if (selectDateStart && selectDateEnd) {
       const startDate = new Date(`${selectDateStart}T00:00:00+07:00`);
-
       const endDate = new Date(`${selectDateEnd}T23:59:59+07:00`);
-
-      where.createdAt = {
-        gte: new Date(startDate.toISOString()),
-        lte: new Date(endDate.toISOString()),
-      };
+      if (
+        !Number.isNaN(startDate.getTime()) &&
+        !Number.isNaN(endDate.getTime())
+      ) {
+        where.createdAt = { gte: startDate, lte: endDate };
+      }
     }
 
-    const docdirectors = await prisma.docDirector.findMany({
-      where,
-      // skip,
-      // take,
-      orderBy: {
-        createdAt: "desc",
-      },
-      include: {
-        docdtlogs: {
-          include: {
-            docstatus: true,
+    const [docdirectors, total] = await Promise.all([
+      prisma.docDirector.findMany({
+        where,
+        skip,
+        take,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        include: {
+          docdtlogs: {
+            include: { docstatus: true },
+            take: 1,
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           },
-          take: 1,
-          orderBy: { createdAt: "desc" },
-        },
-        priority: true,
-        doctype: true,
-        closureStatus: true,
-        creator: {
-          select: {
-            username: true,
-            employee: {
-              select: {
-                first_name: true,
-                last_name: true,
-                emp_code: true,
-                gender: true,
-                tel: true,
-                email: true,
+          priority: true,
+          doctype: true,
+          closureStatus: true,
+          creator: {
+            select: {
+              username: true,
+              employee: {
+                select: {
+                  first_name: true,
+                  last_name: true,
+                  emp_code: true,
+                  gender: true,
+                  tel: true,
+                  email: true,
+                },
               },
             },
           },
         },
-      },
-    });
+      }),
+      prisma.docDirector.count({ where }),
+    ]);
 
-    // const total = await prisma.docDirector.count({ where });
-
-    // Format dates
     const formattedDocs = docdirectors.map((doc) => ({
       ...doc,
-      createdAt: moment(doc.createdAt).tz("Asia/Vientiane").format(),
-      updatedAt: moment(doc.updatedAt).tz("Asia/Vientiane").format(),
+      createdAt: formatDate(doc.createdAt),
+      updatedAt: formatDate(doc.updatedAt),
     }));
 
-    res.json(formattedDocs);
-
-    // res.json({
-    //   total,
-    //   page: pageNumber,
-    //   limit: pageSize,
-    //   totalPages: Math.ceil(total / pageSize),
-    //   formattedDocs,
-    // });
+    return res.json({
+      total,
+      page: pageNumber,
+      limit: pageSize,
+      totalPages: Math.ceil(total / pageSize),
+      formattedDocs,
+    });
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ message: "Server Error" });
+    console.error("Error listing docdirectors:", err);
+    return res.status(500).json({ message: "Server Error" });
   }
 };
