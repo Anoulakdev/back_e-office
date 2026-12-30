@@ -101,6 +101,7 @@ const parseClosureStatusFilter = (raw) => {
 module.exports = async (req, res) => {
   try {
     const {
+      search,
       selectDateStart,
       selectDateEnd,
       page = 1,
@@ -116,6 +117,14 @@ module.exports = async (req, res) => {
 
     const where = {};
     const docexternalWhere = {};
+
+    const trimmedSearch = typeof search === "string" ? search.trim() : "";
+    if (trimmedSearch) {
+      docexternalWhere.OR = [
+        { docex_no: { contains: trimmedSearch, mode: "insensitive" } },
+        { docex_title: { contains: trimmedSearch, mode: "insensitive" } },
+      ];
+    }
 
     if (selectDateStart && selectDateEnd) {
       const startDate = new Date(`${selectDateStart}T00:00:00+07:00`);

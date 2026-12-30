@@ -4,6 +4,7 @@ const moment = require("moment-timezone");
 module.exports = async (req, res) => {
   try {
     const {
+      search,
       selectDateStart,
       selectDateEnd,
       doctypeId,
@@ -24,16 +25,36 @@ module.exports = async (req, res) => {
       const startDate = new Date(`${selectDateStart}T00:00:00+07:00`);
       const endDate = new Date(`${selectDateEnd}T23:59:59+07:00`);
 
-      where.createdAt = {
-        gte: new Date(startDate.toISOString()),
-        lte: new Date(endDate.toISOString()),
-      };
+      if (
+        !Number.isNaN(startDate.getTime()) &&
+        !Number.isNaN(endDate.getTime())
+      ) {
+        where.createdAt = {
+          gte: startDate,
+          lte: endDate,
+        };
+      }
     }
 
+    const docdirectorWhere = {};
+
     if (doctypeId) {
-      where.docdirector = {
-        doctypeId: Number(doctypeId),
-      };
+      const doctypeIdNum = Number(doctypeId);
+      if (Number.isInteger(doctypeIdNum) && doctypeIdNum > 0) {
+        docdirectorWhere.doctypeId = doctypeIdNum;
+      }
+    }
+
+    const trimmedSearch = typeof search === "string" ? search.trim() : "";
+    if (trimmedSearch) {
+      docdirectorWhere.OR = [
+        { docdt_no: { contains: trimmedSearch, mode: "insensitive" } },
+        { docdt_title: { contains: trimmedSearch, mode: "insensitive" } },
+      ];
+    }
+
+    if (Object.keys(docdirectorWhere).length > 0) {
+      where.docdirector = docdirectorWhere;
     }
 
     const [doctrackings, total] = await Promise.all([

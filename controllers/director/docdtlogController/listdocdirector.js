@@ -100,6 +100,7 @@ const parseClosureStatusFilter = (raw) => {
 module.exports = async (req, res) => {
   try {
     const {
+      search,
       selectDateStart,
       selectDateEnd,
       page = 1,
@@ -115,6 +116,14 @@ module.exports = async (req, res) => {
 
     const where = {};
     const docdirectorWhere = {};
+
+    const trimmedSearch = typeof search === "string" ? search.trim() : "";
+    if (trimmedSearch) {
+      docdirectorWhere.OR = [
+        { docdt_no: { contains: trimmedSearch, mode: "insensitive" } },
+        { docdt_title: { contains: trimmedSearch, mode: "insensitive" } },
+      ];
+    }
 
     if (selectDateStart && selectDateEnd) {
       const startDate = new Date(`${selectDateStart}T00:00:00+07:00`);

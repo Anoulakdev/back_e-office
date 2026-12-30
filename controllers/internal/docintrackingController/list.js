@@ -4,6 +4,7 @@ const moment = require("moment-timezone");
 module.exports = async (req, res) => {
   try {
     const {
+      search,
       selectDateStart,
       selectDateEnd,
       doctypeId,
@@ -22,10 +23,15 @@ module.exports = async (req, res) => {
       const startDate = new Date(`${selectDateStart}T00:00:00+07:00`);
       const endDate = new Date(`${selectDateEnd}T23:59:59+07:00`);
 
-      where.createdAt = {
-        gte: new Date(startDate.toISOString()),
-        lte: new Date(endDate.toISOString()),
-      };
+      if (
+        !Number.isNaN(startDate.getTime()) &&
+        !Number.isNaN(endDate.getTime())
+      ) {
+        where.createdAt = {
+          gte: startDate,
+          lte: endDate,
+        };
+      }
     }
 
     if (req.user.roleId === 2) {
@@ -36,10 +42,25 @@ module.exports = async (req, res) => {
       where.receiverCode = req.user.username;
     }
 
+    const docinternalWhere = {};
+
     if (doctypeId) {
-      where.docinternal = {
-        doctypeId: Number(doctypeId),
-      };
+      const doctypeIdNum = Number(doctypeId);
+      if (Number.isInteger(doctypeIdNum) && doctypeIdNum > 0) {
+        docinternalWhere.doctypeId = doctypeIdNum;
+      }
+    }
+
+    const trimmedSearch = typeof search === "string" ? search.trim() : "";
+    if (trimmedSearch) {
+      docinternalWhere.OR = [
+        { docin_no: { contains: trimmedSearch, mode: "insensitive" } },
+        { docin_title: { contains: trimmedSearch, mode: "insensitive" } },
+      ];
+    }
+
+    if (Object.keys(docinternalWhere).length > 0) {
+      where.docinternal = docinternalWhere;
     }
 
     const [doctrackings, total] = await Promise.all([

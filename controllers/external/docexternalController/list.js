@@ -28,7 +28,7 @@ module.exports = async (req, res) => {
     const {
       search,
       priority,
-      outsider,
+      outsiderId,
       assignto,
       selectDateStart,
       selectDateEnd,
@@ -77,13 +77,9 @@ module.exports = async (req, res) => {
       }
     }
 
-    const trimmedOutsider = typeof outsider === "string" ? outsider.trim() : "";
-    if (trimmedOutsider) {
-      where.outsider = {
-        is: {
-          name: { contains: trimmedOutsider, mode: "insensitive" },
-        },
-      };
+    const outsiderIdNum = toPositiveInt(outsiderId);
+    if (outsiderIdNum) {
+      where.outsiderId = outsiderIdNum;
     }
 
     if (selectDateStart && selectDateEnd) {
